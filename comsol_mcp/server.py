@@ -1,0 +1,2954 @@
+"""COMSOL Multiphysics MCP server.
+
+通过 mph (MPh) + JPype 驱动本机 COMSOL 6.4，把建模、求解、出图、
+结果导出暴露成 MCP 工具，供 opencode 之类的 MCP 客户端调用。
+
+设计要点
+--------
+* COMSOL 的 Java API 只能在一个线程里使用，所有调用都排队进同一个
+  worker 线程，避免 JPype/COMSOL 的线程问题。
+* 后台求解不阻塞状态查询：求解作业提交给 worker，状态从共享状态读取。
+* 默认连接 2036 端口（COMSOL 默认端口），这样 COMSOL Desktop 也能
+  通过 File > COMSOL Multiphysics Server > Connect to Server 连上同一个
+  server，看到并操作同一个模型。
+"""
+
+from __future__ import annotations
+
+import ast
+import csv
+import json
+import logging
+import os
+import queue
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import traceback
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+BASE = Path(os.environ.get("COMSOL_MCP_HOME", Path.cwd())).resolve()
+LOG_DIR = BASE / "logs"
+OUT_DIR = BASE / "out"
+for _directory in (LOG_DIR, OUT_DIR):
+    try:
+        _directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # 目录不可写时仍允许 MCP server 启动；具体工具会返回明确的写入错误
+        pass
+
+LOG_FILE = LOG_DIR / "comsol-mcp.log"
+LOG_MAX_BYTES = max(
+    1024, int(os.environ.get("COMSOL_MCP_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+)
+LOG_BACKUPS = max(1, int(os.environ.get("COMSOL_MCP_LOG_BACKUPS", "3")))
+_LOG_FORMAT = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("comsol-mcp")
+log.setLevel(logging.INFO)
+log.propagate = False
+
+
+def _log_target(handler) -> str:
+    return os.path.normcase(os.path.abspath(getattr(handler, "baseFilename", "")))
+
+
+def _install_log_handler() -> logging.Handler:
+    """安装轮转日志；只作用于 comsol-mcp logger，失败时不阻塞服务启动。"""
+    target = os.path.normcase(os.path.abspath(str(LOG_FILE)))
+    for handler in log.handlers:
+        if isinstance(handler, RotatingFileHandler) and _log_target(handler) == target:
+            return handler
+    try:
+        handler = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUPS,
+            encoding="utf-8",
+        )
+        handler.setFormatter(_LOG_FORMAT)
+        log.addHandler(handler)
+        return handler
+    except Exception:
+        # 日志文件不可写时，业务继续运行；不要让日志初始化拖垮 MCP server
+        fallback = logging.NullHandler()
+        log.addHandler(fallback)
+        return fallback
+
+
+LOG_HANDLER = _install_log_handler()
+log.info("COMSOL MCP starting; base=%s; log=%s", BASE, LOG_FILE)
+
+# COMSOL 安装根目录：优先环境变量，其次通过 mph 自动发现注册表里的安装
+def _comsol_root() -> Path | None:
+    env = os.environ.get("COMSOL_ROOT")
+    if env:
+        return Path(env)
+    try:
+        from mph import discovery
+
+        return Path(discovery.backend()["root"])
+    except Exception:
+        return None
+
+
+COMSOL_ROOT = _comsol_root()
+DEFAULT_PORT = int(os.environ.get("COMSOL_PORT", "2036"))
+# 空闲多久后自动退出（秒）。0 表示禁用。避免客户端遗弃后进程堆积。
+IDLE_TIMEOUT = int(os.environ.get("COMSOL_MCP_IDLE_TIMEOUT", "1800"))
+# Worker 队列上限：求解期间客户端若疯狂重试，快速拒绝而不是无限堆积。
+MAX_PENDING = max(1, int(os.environ.get("COMSOL_MCP_MAX_PENDING", "32")))
+RECENT_TASKS = 20
+
+
+def _comsol_exe(name: str = "comsol.exe") -> Path:
+    root = COMSOL_ROOT or Path(".")
+    return root / "bin" / "win64" / name
+
+import mph
+
+try:
+    import numpy as np
+except Exception:  # pragma: no cover
+    np = None
+
+from mcp.server.mcpserver import MCPServer
+
+mcp = MCPServer(
+    "comsol",
+    instructions=(
+        "驱动本机 COMSOL Multiphysics。典型流程：comsol_start -> comsol_open "
+        "-> comsol_inspect -> comsol_params/comsol_python 改模型 -> comsol_mesh "
+        "-> comsol_solve -> comsol_eval/comsol_plot。"
+    ),
+)
+
+
+# --------------------------------------------------------------------------
+# 共享状态
+# --------------------------------------------------------------------------
+
+STATE: dict[str, Any] = {
+    "connected": False,
+    "connection_state": "disconnected",
+    "host": None,
+    "port": None,
+    "version": None,
+    "models": [],
+    "current": None,
+    "busy": False,
+    "job": None,
+    "job_status": "idle",
+    "job_started": None,
+    "last_error": None,
+    "last_solve": None,
+    "started_by_us": False,
+    "stopped": False,
+    "disconnected_reason": None,
+    "last_refresh": None,
+}
+STATE_LOCK = threading.Lock()
+
+
+def _snapshot() -> dict[str, Any]:
+    with STATE_LOCK:
+        return dict(STATE)
+
+
+def _set(**kwargs: Any) -> None:
+    with STATE_LOCK:
+        STATE.update(kwargs)
+
+
+# --------------------------------------------------------------------------
+# Worker 线程：所有 COMSOL 调用都在这条线程上串行执行
+# --------------------------------------------------------------------------
+
+
+def _op_name(fn) -> str:
+    """从闭包函数的 __qualname__ 取出外层工具名，状态里比 'job' 可读。"""
+    qualname = getattr(fn, "__qualname__", "") or ""
+    head = qualname.split(".")[0]
+    if head and not head.startswith("<") and head not in ("Worker", "_loop"):
+        return head
+    return getattr(fn, "__name__", "job")
+
+
+class TaskTimeout(TimeoutError):
+    """调用方等待超时，但任务仍在 Worker 里执行。"""
+
+    code = "TASK_TIMEOUT"
+
+    def __init__(self, task_id: str, operation: str, seconds: float) -> None:
+        self.task_id = task_id
+        self.operation = operation
+        self.hint = (
+            "任务仍在执行，不是执行失败；用 comsol_status 查看 worker.current/recent_tasks，"
+            "不要重复提交同一个操作。"
+        )
+        super().__init__(
+            f"任务 {task_id}（{operation}）等待 {seconds:.0f}s 超时；{self.hint}"
+        )
+
+
+class ModelBusy(RuntimeError):
+    """有求解/长任务占用 Worker，修改类调用快速失败。"""
+
+    code = "MODEL_BUSY"
+
+    def __init__(self, job: str, elapsed: float) -> None:
+        self.job = job
+        self.retry_after_s = 30
+        self.hint = "求解进行中；等 comsol_status 显示 busy=false 后再调用。"
+        super().__init__(
+            f"模型正忙（{job}，已运行 {elapsed:.0f}s）；{self.hint}"
+        )
+
+
+class WorkerOverloaded(RuntimeError):
+    """队列已满，拒绝新任务，避免超时重试把队列越堆越长。"""
+
+    code = "WORKER_OVERLOADED"
+
+    def __init__(self, pending: int) -> None:
+        self.pending = pending
+        super().__init__(
+            f"Worker 队列已满（{pending} 个待执行任务）；先等当前任务结束，"
+            "不要继续重试。"
+        )
+
+
+class WorkerDead(RuntimeError):
+    """Worker 线程已退出，JVM 无法在本进程恢复。"""
+
+    code = "WORKER_FATAL"
+
+    def __init__(self, detail: str = "") -> None:
+        self.hint = "COMSOL 调用线程已停止，本 MCP 进程无法恢复；请重启 comsol MCP 服务。"
+        super().__init__(f"COMSOL Worker 已停止{('：' + detail) if detail else ''}；{self.hint}")
+
+
+class Worker:
+    """单线程执行所有 COMSOL 调用，并提供可观测的任务状态。"""
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue = queue.Queue(maxsize=MAX_PENDING)
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._pending = 0
+        self._current: dict[str, Any] | None = None
+        self._recent: list[dict[str, Any]] = []
+        self._fatal: str | None = None
+        self._thread = threading.Thread(
+            target=self._loop, name="comsol-worker", daemon=True
+        )
+        self._thread.start()
+
+    def _new_task(self, operation: str) -> tuple[str, dict[str, Any]]:
+        with self._lock:
+            self._seq += 1
+            task_id = f"t{self._seq:04d}"
+            task = {
+                "id": task_id,
+                "operation": operation or "job",
+                "submitted_at": time.time(),
+            }
+        return task_id, task
+
+    def _loop(self) -> None:
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return
+                task_id, operation, fn, box, done, _submitted = item
+                started = time.time()
+                with self._lock:
+                    self._pending = max(0, self._pending - 1)
+                    self._current = {
+                        "task_id": task_id,
+                        "operation": operation,
+                        "started_at": started,
+                    }
+                status = "succeeded"
+                error_text = None
+                try:
+                    box["result"] = fn()
+                except BaseException as exc:  # 记录所有失败，不能杀死 Worker
+                    status = "failed"
+                    error_text = f"{type(exc).__name__}: {exc}"
+                    box["error"] = exc
+                    box["traceback"] = traceback.format_exc()
+                    log.warning("Worker task %s (%s) failed: %s", task_id, operation, error_text)
+                finally:
+                    finished = time.time()
+                    result = box.get("result")
+                    if result is not None and not isinstance(
+                        result, (dict, list, str, int, float, bool)
+                    ):
+                        result_brief = type(result).__name__
+                    else:
+                        result_brief = str(result)[:300] if result is not None else None
+                    with self._lock:
+                        self._current = None
+                        self._recent.append(
+                            {
+                                "task_id": task_id,
+                                "operation": operation,
+                                "status": status,
+                                "started_at": started,
+                                "finished_at": finished,
+                                "elapsed_s": round(finished - started, 2),
+                                "result": result_brief,
+                                "error": error_text[:500] if error_text else None,
+                            }
+                        )
+                        self._recent = self._recent[-RECENT_TASKS:]
+                    done.set()
+        except BaseException as exc:  # 线程死亡必须留下证据
+            self._fatal = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                self._current = None
+            log.exception("COMSOL worker thread died")
+
+    def _busy_info(self) -> tuple[bool, str, float]:
+        with STATE_LOCK:
+            busy = bool(STATE.get("busy"))
+            job = str(STATE.get("job") or "solve")
+            started = STATE.get("job_started") or time.time()
+        return busy, job, max(0.0, time.time() - float(started))
+
+    def call(self, fn, timeout: float | None = None, operation: str = ""):
+        _touch()
+        if threading.current_thread() is self._thread:
+            return fn()
+        if self._fatal:
+            raise WorkerDead(self._fatal)
+        if not self._thread.is_alive():
+            raise WorkerDead("线程已退出")
+        busy, job, elapsed = self._busy_info()
+        if busy:
+            raise ModelBusy(job, elapsed)
+
+        task_id, task = self._new_task(operation or _op_name(fn))
+        box: dict[str, Any] = {}
+        done = threading.Event()
+        with self._lock:
+            self._pending += 1
+        try:
+            self._queue.put_nowait(
+                (task_id, task["operation"], fn, box, done, task["submitted_at"])
+            )
+        except queue.Full:
+            with self._lock:
+                self._pending = max(0, self._pending - 1)
+            log.warning("Worker queue full (pending=%s); rejecting %s", self._pending, task["operation"])
+            raise WorkerOverloaded(self._pending) from None
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not done.is_set():
+            if not self._thread.is_alive():
+                raise WorkerDead(self._fatal or "线程已退出")
+            wait = 0.5
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    log.warning(
+                        "Task %s (%s) timed out after %ss; still running",
+                        task_id,
+                        task["operation"],
+                        timeout,
+                    )
+                    raise TaskTimeout(task_id, task["operation"], timeout or 0)
+                wait = min(wait, remaining)
+            done.wait(wait)
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    def submit(self, fn, operation: str = "") -> str:
+        """把任务丢进队列，不等待结果。返回 task_id。"""
+        if self._fatal:
+            raise WorkerDead(self._fatal)
+        if not self._thread.is_alive():
+            raise WorkerDead("线程已退出")
+        task_id, task = self._new_task(operation or _op_name(fn))
+        with self._lock:
+            self._pending += 1
+        try:
+            self._queue.put_nowait(
+                (task_id, task["operation"], fn, {}, threading.Event(), task["submitted_at"])
+            )
+        except queue.Full:
+            with self._lock:
+                self._pending = max(0, self._pending - 1)
+            log.warning("Worker queue full (pending=%s); rejecting submit %s", self._pending, task["operation"])
+            raise WorkerOverloaded(self._pending) from None
+        return task_id
+
+    def active(self) -> bool:
+        with self._lock:
+            return self._current is not None or self._pending > 0
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            current = dict(self._current) if self._current else None
+            if current:
+                current["elapsed_s"] = round(time.time() - current["started_at"], 2)
+            recent = list(reversed(self._recent[-5:]))
+            return {
+                "alive": self._thread.is_alive(),
+                "fatal": self._fatal,
+                "pending": self._pending,
+                "current": current,
+                "recent_tasks": recent,
+            }
+
+
+WORKER = Worker()
+
+# 最后一次工具调用时间：用于空闲退出，防止客户端断开后进程堆积
+LAST_ACTIVITY = [time.time()]
+
+
+def _touch() -> None:
+    LAST_ACTIVITY[0] = time.time()
+
+
+def _should_exit(now: float) -> bool:
+    """纯函数，便于测试：只有真正没有任务时才允许空闲退出。"""
+    if IDLE_TIMEOUT <= 0:
+        return False
+    if _snapshot().get("busy") or WORKER.active():
+        # 求解或任何 Worker 任务期间绝不退出
+        LAST_ACTIVITY[0] = now
+        return False
+    return now - LAST_ACTIVITY[0] > IDLE_TIMEOUT
+
+
+def _idle_watchdog() -> None:
+    interval = 30 if IDLE_TIMEOUT <= 0 else max(1, min(30, IDLE_TIMEOUT))
+    while True:
+        time.sleep(interval)
+        if _should_exit(time.time()):
+            log.info("Idle for %ss, exiting to avoid a stale process.", IDLE_TIMEOUT)
+            os._exit(0)
+
+
+threading.Thread(target=_idle_watchdog, name="idle-watchdog", daemon=True).start()
+
+# worker 线程里持有的真实对象
+CLIENT = None
+MODEL = None
+
+
+# --------------------------------------------------------------------------
+# 辅助函数
+# --------------------------------------------------------------------------
+
+
+def _json(data: Any, indent: int = 2) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=indent, default=_default)
+
+
+def _error_payload(exc: BaseException) -> dict[str, Any]:
+    """统一错误结构：保留 error_code/task_id/hint，别让客户端只看到一段字符串。"""
+    data: dict[str, Any] = {"error": str(exc)}
+    code = getattr(exc, "code", None)
+    if code is not None:
+        data["error_code"] = code
+    for attr in ("task_id", "operation", "hint", "retry_after_s", "pending", "job"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            data[attr] = value
+    return data
+
+
+def _default(obj: Any) -> Any:
+    try:
+        if np is not None and isinstance(obj, np.generic):
+            return obj.item()
+        if np is not None and isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return str(obj)
+    except Exception:
+        return repr(obj)
+
+
+def _resolve(path: str) -> Path:
+    p = Path(os.path.expandvars(os.path.expanduser(str(path))))
+    if not p.is_absolute():
+        p = (BASE / p).resolve()
+    return p
+
+
+def _port_open(port: int, host: str = "127.0.0.1") -> bool:
+    # COMSOL 有时只监听 IPv6（::），两种都试一遍
+    for family, address in (
+        (socket.AF_INET, (host, port)),
+        (socket.AF_INET6, ("::1", port)),
+    ):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(0.6)
+                if s.connect_ex(address) == 0:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _need_client():
+    if CLIENT is None:
+        raise RuntimeError(
+            "尚未连接 COMSOL。先调用 comsol_start（或 comsol_open，会自动启动）。"
+        )
+    return CLIENT
+
+
+def _model_tag(model) -> str | None:
+    try:
+        return str(model.java.tag())
+    except Exception:
+        return None
+
+
+def _rebind_model(stale):
+    """当前模型对象失效后，按 tag/名字在 Client 里重新绑定；歧义时报错而不是乱选。"""
+    client = _need_client()
+    stale_tag = _model_tag(stale)
+    stale_name = _safe(lambda: stale.name()) or (
+        (_snapshot().get("current") or {}).get("name")
+    )
+    candidates = list(client.models())
+    matches = [
+        m for m in candidates if stale_tag and _model_tag(m) == stale_tag
+    ]
+    if not matches and stale_name:
+        matches = [
+            m for m in candidates
+            if _safe(lambda m=m: m.name()) == stale_name
+        ]
+    if len(matches) == 1:
+        log.warning("Model %s was stale; rebound to tag %s", stale_name, _model_tag(matches[0]))
+        return matches[0]
+    if len(matches) > 1:
+        tags = [_model_tag(m) for m in matches]
+        log.warning("Model %s is ambiguous; candidates=%s", stale_name, tags)
+        raise RuntimeError(
+            f"MODEL_AMBIGUOUS：会话里有多个同名模型 {stale_name}（tag={tags}）。"
+            "先用 comsol_use 指定其中一个。"
+        )
+    log.warning("Model %s is stale and could not be rebound", stale_name or stale_tag or "?")
+    raise RuntimeError(
+        f"MODEL_STALE：当前模型 {stale_name or stale_tag or '?'} 已不在 COMSOL 会话中。"
+        "可能被 Desktop 关闭或卸载了；用 comsol_open 重新打开。"
+    )
+
+
+def _need_model():
+    global MODEL
+    _need_client()
+    if MODEL is None:
+        raise RuntimeError("没有打开的模型。先调用 comsol_open 或 comsol_python 新建。")
+    if _model_tag(MODEL) is None:
+        MODEL = _rebind_model(MODEL)
+        _refresh_state()
+    return MODEL
+
+
+def _java():
+    return _need_model().java
+
+
+def _tags(node) -> list[str]:
+    try:
+        return [str(t) for t in node.tags()]
+    except Exception:
+        return []
+
+
+def _label(node) -> str:
+    try:
+        return str(node.label())
+    except Exception:
+        return ""
+
+
+def _safe(fn, **kwargs):
+    """执行并忽略异常，用于取属性。"""
+    try:
+        return fn()
+    except Exception:
+        if kwargs.get("raise"):
+            raise
+        return None
+
+
+def _status_dict() -> dict[str, Any]:
+    # 只读共享缓存，不碰 JVM：status 可能在任何线程被调用
+    with STATE_LOCK:
+        data = dict(STATE)
+        data["models"] = [dict(m) for m in STATE["models"]]
+        if STATE.get("current"):
+            data["current"] = dict(STATE["current"])
+    return data
+
+
+def _refresh_state() -> None:
+    """刷新模型缓存。必须在 worker 线程里调用。"""
+    models: list[dict[str, Any]] = []
+    current = None
+    if CLIENT is not None:
+        try:
+            models = [
+                {"name": m.name(), "tag": str(m.java.tag())} for m in CLIENT.models()
+            ]
+        except Exception as exc:
+            log.warning("Could not refresh model list: %s", exc)
+            # 不确定是临时 Java 异常还是真的断线：保留旧 connected，标记 unverified
+            _set(
+                connection_state="unverified",
+                disconnected_reason=str(exc),
+                last_refresh_error=str(exc),
+            )
+            return
+        if MODEL is not None:
+            try:
+                current = {
+                    "name": MODEL.name(),
+                    "tag": str(MODEL.java.tag()),
+                    "file": str(MODEL.file()) if _has_file(MODEL) else None,
+                }
+            except Exception:
+                current = None
+    _set(
+        models=models,
+        current=current,
+        connected=CLIENT is not None,
+        connection_state="connected" if CLIENT is not None else "disconnected",
+        disconnected_reason=None,
+        last_refresh=time.time(),
+    )
+
+
+def _has_file(model) -> bool:
+    try:
+        text = str(model.java.getFilePath())
+        return bool(text) and text not in ("", "null")
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------
+# 连接管理
+# --------------------------------------------------------------------------
+
+
+def _connect_or_start(port: int, cores: int | None, version: str | None):
+    global CLIENT
+    if CLIENT is not None:
+        if _snapshot().get("connection_state") != "connected":
+            # 缓存说连接未验证，先 ping 一次；同进程不能重建 Client，失败只能重启 MCP
+            try:
+                CLIENT.models()
+            except Exception as exc:
+                _set(connection_state="disconnected", disconnected_reason=str(exc))
+                raise RuntimeError(
+                    "CLIENT_DISCONNECTED：COMSOL 连接已断开，本进程无法重新创建 Client。"
+                    "请重启 comsol MCP 服务后再连接。"
+                    f"（{exc}）"
+                ) from exc
+            _set(connected=True, connection_state="connected", disconnected_reason=None)
+        return CLIENT
+
+    if _snapshot().get("stopped"):
+        raise RuntimeError(
+            "本次 MCP 进程的 COMSOL 连接已停止，JVM 无法重启。"
+            "请重启 opencode 中的 comsol MCP 服务（或重启 opencode）后再连接。"
+        )
+
+    if _port_open(port):
+        log.info("Connecting to existing COMSOL server on port %s", port)
+        CLIENT = mph.Client(port=port)
+        _set(started_by_us=False, host="localhost", port=port)
+    else:
+        log.info("Starting COMSOL server on port %s", port)
+        CLIENT = mph.start(cores=cores, port=port, version=version)
+        _set(started_by_us=True, host="localhost", port=port)
+
+    _set(
+        connected=True,
+        connection_state="connected",
+        disconnected_reason=None,
+        version=CLIENT.version,
+        port=getattr(CLIENT, "port", None) or port,
+        models=[],
+    )
+    return CLIENT
+
+
+@mcp.tool(
+    description=(
+        "查看 COMSOL 连接状态：是否已连接、端口、COMSOL 版本、已加载模型、"
+        "当前模型、是否正在后台求解、上次错误。不会启动任何东西。"
+    )
+)
+def comsol_status() -> str:
+    data = _status_dict()
+    data["worker"] = WORKER.status()
+    if not data.get("connected"):
+        reason = data.get("disconnected_reason")
+        data["hint"] = (
+            "COMSOL 连接不可用"
+            + (f"：{reason}" if reason else "")
+            + "。运行 comsol_start 重试；若提示 JVM 已停止，需要重启 comsol MCP 服务。"
+        )
+    elif data.get("connection_state") == "unverified":
+        data["hint"] = (
+            "上次连接检查失败，连接状态未知（可能是临时 Java 异常）。"
+            "运行 comsol_start 会先 ping 再决定；不要直接假设还能用。"
+        )
+    elif data.get("busy"):
+        started = data.get("job_started")
+        elapsed = round(time.time() - started, 1) if started else None
+        data["hint"] = (
+            f"求解进行中（{data.get('job')}，{elapsed}s）；"
+            "用 comsol_status 轮询；不要重复提交修改类操作。"
+        )
+    return _json(data)
+
+
+@mcp.tool(
+    description=(
+        "连接或启动 COMSOL 后端。默认端口 2036：如果该端口已有 server 就连接它"
+        "（例如 Desktop 已连上的 server），否则启动一个新的 server。"
+        "cores 为 0 表示使用全部核心。首次启动约 10-20 秒。"
+    )
+)
+def comsol_start(port: int = DEFAULT_PORT, cores: int = 0, version: str = "") -> str:
+    def job():
+        client = _connect_or_start(port, cores or None, version or None)
+        _refresh_state()
+        return {
+            "connected": True,
+            "port": _snapshot().get("port") or port,
+            "version": client.version,
+            "started_by_us": _snapshot().get("started_by_us"),
+            "models": [m["name"] for m in _snapshot().get("models", [])],
+        }
+
+    try:
+        return _json(WORKER.call(job, timeout=180))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "断开并停止 COMSOL 后端。默认只断开当前客户端；stop_server=true 时"
+        "同时关闭由本工具启动的 server 进程。Desktop 若正连着该 server 会被断开。"
+    )
+)
+def comsol_stop(stop_server: bool = True) -> str:
+    def job():
+        global CLIENT, MODEL
+        log.info("COMSOL stop requested; stop_server=%s", stop_server)
+        info: dict[str, Any] = {}
+        if CLIENT is not None:
+            try:
+                CLIENT.disconnect()
+            except Exception as exc:
+                info["disconnect_error"] = str(exc)
+            CLIENT = None
+            MODEL = None
+        if stop_server:
+            try:
+                from mph import session
+
+                server = getattr(session, "server", None)
+                if server is not None:
+                    server.stop()
+                    session.server = None
+                    info["server_stopped"] = True
+                else:
+                    info["server_stopped"] = False
+                # 清掉 mph 模块里的 client，避免后续误判为“还连着”
+                session.client = None
+            except Exception as exc:
+                info["server_error"] = str(exc)
+        _set(
+            connected=False,
+            connection_state="disconnected",
+            host=None,
+            port=None,
+            models=[],
+            current=None,
+            busy=False,
+            job=None,
+            job_status="stopped",
+            job_started=None,
+            stopped=True,
+            disconnected_reason="已手动停止",
+        )
+        info["hint"] = (
+            "COMSOL 连接已释放；本 MCP 进程的 JVM 无法重启，"
+            "需要重新连接请重启 comsol MCP 服务。"
+        )
+        log.info("COMSOL client released; stop_server_info=%s", info)
+        return info
+
+    try:
+        return _json(WORKER.call(job, timeout=60))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+# --------------------------------------------------------------------------
+# 模型
+# --------------------------------------------------------------------------
+
+
+@mcp.tool(
+    description=(
+        "打开一个 .mph 模型，或新建空模型（new=true）。path 支持中文和相对路径"
+        "（相对 comsol-bridge 目录）。打开后该模型成为当前操作对象。"
+        "对于大模型（>50MB）加载可能需要几十秒。"
+    )
+)
+def comsol_open(path: str = "", new: bool = False, name: str = "") -> str:
+    def job():
+        global MODEL
+        client = _need_client() if CLIENT is not None else _connect_or_start(
+            DEFAULT_PORT, None, None
+        )
+        reused = False
+        if new:
+            MODEL = client.create(name or "Model")
+            source = None
+        else:
+            if not path:
+                raise ValueError("new=false 时必须提供 path。")
+            target = _resolve(path)
+            if not target.exists():
+                raise FileNotFoundError(f"找不到模型文件：{target}")
+            # 同一个文件已经加载过就复用，避免堆出 model2/model3 副本
+            for candidate in client.models():
+                try:
+                    if Path(str(candidate.file())).resolve() == target:
+                        MODEL = candidate
+                        reused = True
+                        break
+                except Exception:
+                    continue
+            if MODEL is None or not reused:
+                MODEL = client.load(str(target))
+            source = str(target)
+
+        _refresh_state()
+        info = {
+            "name": MODEL.name(),
+            "tag": str(MODEL.java.tag()),
+            "file": source,
+            "components": MODEL.components(),
+            "reused": reused,
+        }
+        return info
+
+    try:
+        return _json(WORKER.call(job, timeout=600))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "切换当前操作的模型。model 传模型名或 tag（见 comsol_status 的 models 列表）。"
+        "一个后端可以同时加载多个 .mph，用这个工具指定后续操作作用于哪一个。"
+    )
+)
+def comsol_use(model: str) -> str:
+    def job():
+        global MODEL
+        client = _need_client()
+        target = None
+        for item in client.models():
+            if model in (item.name(), str(item.java.tag())):
+                target = item
+                break
+        if target is None:
+            names = [f"{m.name()}({m.java.tag()})" for m in client.models()]
+            raise ValueError(f"找不到模型 {model}，现有：{names}")
+        MODEL = target
+        _refresh_state()
+        return {
+            "current": MODEL.name(),
+            "tag": str(MODEL.java.tag()),
+            "file": str(MODEL.file()) if _has_file(MODEL) else None,
+        }
+
+    try:
+        return _json(WORKER.call(job, timeout=60))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+def _save_error_code(exc: BaseException) -> str:
+    text = (str(exc) or "").lower()
+    if any(k in text for k in ("锁定", "locked", "in use", "另一个模型", "being used")):
+        return "SAVE_LOCKED"
+    if any(
+        k in text
+        for k in (
+            "拒绝访问",
+            "permission",
+            "access is denied",
+            "read-only",
+            "只读",
+            "写保护",
+            "write-protected",
+        )
+    ):
+        return "SAVE_PERMISSION_DENIED"
+    if any(k in text for k in ("磁盘", "no space", "disk full", "空间不足")):
+        return "SAVE_NO_SPACE"
+    return "SAVE_FAILED"
+
+
+def _save_hint(code: str) -> str:
+    return {
+        "SAVE_LOCKED": (
+            "目标 .mph 可能正在 COMSOL Desktop 中打开并被锁定。"
+            "先关闭 Desktop 里的该模型，或用 path 另存为新文件；原文件没有被删除。"
+        ),
+        "SAVE_PERMISSION_DENIED": "检查文件只读属性、目录权限或是否被其他程序占用。",
+        "SAVE_NO_SPACE": "清理目标磁盘空间后重试。",
+        "BACKUP_FAILED": "备份失败，未执行保存；检查备份目录权限和磁盘空间。",
+        "SAVE_VERIFY_FAILED": "保存后文件不存在或为空；原文件和备份都保留，请检查磁盘/权限。",
+        "SAVE_FAILED": "保存失败；原文件和备份都保留，可查看 error 详情。",
+    }.get(code, "保存失败；原文件和备份都保留。")
+
+
+@mcp.tool(
+    description=(
+        "保存当前模型。path 为空时存回原文件；提供 path 时另存为。"
+        "backup=true 时先把旧文件复制为 .bak-时间戳（不移动原文件），保存失败不会破坏原文件。"
+        "返回 ok/error_code；SAVE_LOCKED 表示文件可能被 Desktop 打开。"
+    )
+)
+def comsol_save(path: str = "", backup: bool = True) -> str:
+    def job():
+        model = _need_model()
+        target = _resolve(path) if path else None
+        if target is None:
+            if not _has_file(model):
+                raise ValueError("模型尚未保存过，请提供 path。")
+            target = Path(str(model.file()))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        backup_path = None
+        if backup and target.exists():
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            candidate = target.with_name(f"{target.stem}.bak-{stamp}{target.suffix}")
+            index = 2
+            while candidate.exists():
+                candidate = target.with_name(
+                    f"{target.stem}.bak-{stamp}-{index}{target.suffix}"
+                )
+                index += 1
+            backup_path = candidate
+            try:
+                shutil.copy2(target, backup_path)
+            except Exception as exc:
+                code = "BACKUP_FAILED"
+                log.warning("Save backup failed: target=%s error=%s", target, str(exc)[:300])
+                return {
+                    "ok": False,
+                    "error_code": code,
+                    "error": str(exc),
+                    "target": str(target),
+                    "backup": None,
+                    "backup_created": False,
+                    "save_succeeded": False,
+                    "original_integrity_verified": False,
+                    "note": "备份失败，未执行保存；原文件未被本工具修改。",
+                    "hint": _save_hint(code),
+                }
+        try:
+            model.java.save(str(target))
+        except Exception as exc:
+            code = _save_error_code(exc)
+            log.warning(
+                "Save failed: code=%s target=%s error=%s", code, target, str(exc)[:300]
+            )
+            return {
+                "ok": False,
+                "error_code": code,
+                "error": str(exc),
+                "target": str(target),
+                "backup": str(backup_path) if backup_path else None,
+                "backup_created": backup_path is not None,
+                "save_succeeded": False,
+                "original_integrity_verified": False,
+                "note": (
+                    "保存失败；目标文件可能存在部分写入，不能仅凭文件存在判断原内容完整。"
+                    "完整旧版在备份中（若 backup_created=true）。"
+                ),
+                "hint": _save_hint(code),
+            }
+        if not target.exists() or target.stat().st_size <= 0:
+            code = "SAVE_VERIFY_FAILED"
+            log.warning("Save verify failed: target=%s", target)
+            return {
+                "ok": False,
+                "error_code": code,
+                "error": "保存后目标文件不存在或为空。",
+                "target": str(target),
+                "backup": str(backup_path) if backup_path else None,
+                "backup_created": backup_path is not None,
+                "save_succeeded": True,
+                "original_integrity_verified": False,
+                "note": "COMSOL 报告保存成功，但落盘校验失败；请用备份恢复或另存。",
+                "hint": _save_hint(code),
+            }
+        _refresh_state()
+        log.info(
+            "Saved model to %s (%s bytes, backup=%s)",
+            target,
+            target.stat().st_size,
+            backup_path,
+        )
+        return {
+            "ok": True,
+            "saved": str(target),
+            "backup": str(backup_path) if backup_path else None,
+            "backup_created": backup_path is not None,
+            "save_succeeded": True,
+            "integrity_check": "size_only",
+            "original_integrity_verified": False,
+            "size_bytes": target.stat().st_size,
+            "note": (
+                "完整性只校验了文件存在且非空；没有重新打开 .mph 验证内容。"
+                "需要内容级保证时请保留备份并另行打开验证。"
+            ),
+        }
+
+    try:
+        return _json(WORKER.call(job, timeout=300, operation="save"))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "查看当前模型的完整结构：参数、组件与维度、几何特征、物理场及其边界条件、"
+        "材料、网格、研究、求解结果与数据集。做任何修改前先用它确认标签。"
+    )
+)
+def comsol_inspect() -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        data: dict[str, Any] = {
+            "name": model.name(),
+            "tag": str(j.tag()),
+            "version": _safe(model.version),
+            "file": str(model.file()) if _has_file(model) else None,
+            "parameters": _safe(lambda: model.parameters()) or {},
+            "components": [],
+            "studies": [],
+            "solutions": _safe(model.solutions) or [],
+            "datasets": _safe(model.datasets) or [],
+            "results": [],
+            "exports": [],
+        }
+
+        for ctag in _tags(j.modelNode()):
+            comp_node = j.modelNode(ctag)
+            comp: dict[str, Any] = {"tag": ctag, "label": _label(comp_node)}
+            geoms = []
+            for gtag in _tags(comp_node.geom()):
+                g = comp_node.geom(gtag)
+                geoms.append(
+                    {
+                        "tag": gtag,
+                        "label": _label(g),
+                        "dim": _safe(g.getSDim),
+                        "domains": _safe(g.getNDomains),
+                        "boundaries": _safe(g.getNBoundaries),
+                        "features": [
+                            {"tag": t, "type": _safe(lambda t=t, g=g: str(g.feature(t).getType()))}
+                            for t in _tags(g.feature())
+                        ],
+                    }
+                )
+            comp["geometry"] = geoms
+
+            physics = []
+            for ptag in _tags(comp_node.physics()):
+                p = comp_node.physics(ptag)
+                feats = []
+                for ftag in _tags(p.feature()):
+                    f = p.feature(ftag)
+                    ent = _safe(lambda f=f: [int(x) for x in f.selection().entities()])
+                    feats.append(
+                        {
+                            "tag": ftag,
+                            "type": _safe(lambda f=f: str(f.getType())),
+                            "selection": ent,
+                        }
+                    )
+                physics.append(
+                    {
+                        "tag": ptag,
+                        "type": _safe(lambda p=p: str(p.getType())),
+                        "label": _label(p),
+                        "selection": _safe(
+                            lambda p=p: [int(x) for x in p.selection().entities()]
+                        ),
+                        "features": feats,
+                    }
+                )
+            comp["physics"] = physics
+
+            comp["materials"] = [
+                {"tag": t, "label": _label(comp_node.material(t))}
+                for t in _tags(comp_node.material())
+            ]
+            comp["selections"] = [
+                {
+                    "tag": t,
+                    "type": _safe(lambda t=t, c=comp_node: str(c.selection(t).getType())),
+                    "entities": _safe(
+                        lambda t=t, c=comp_node: [
+                            int(x) for x in c.selection(t).entities()
+                        ]
+                    ),
+                }
+                for t in _tags(comp_node.selection())
+            ]
+            comp["meshes"] = []
+            for mtag in _tags(comp_node.mesh()):
+                m = comp_node.mesh(mtag)
+                comp["meshes"].append(
+                    {
+                        "tag": mtag,
+                        "elements": _safe(m.getNumElem),
+                        "vertices": _safe(m.getNumVertex),
+                    }
+                )
+            data["components"].append(comp)
+
+        for stag in _tags(j.study()):
+            s = j.study(stag)
+            data["studies"].append(
+                {
+                    "tag": stag,
+                    "label": _label(s),
+                    "features": [
+                        {"tag": t, "type": _safe(lambda t=t, s=s: str(s.feature(t).getType()))}
+                        for t in _tags(s.feature())
+                    ],
+                }
+            )
+
+        for rtag in _tags(j.result()):
+            r = j.result(rtag)
+            data["results"].append(
+                {
+                    "tag": rtag,
+                    "label": _label(r),
+                    "type": _safe(lambda r=r: str(r.getType())),
+                }
+            )
+        for etag in _tags(j.result().export()):
+            e = j.result().export(etag)
+            data["exports"].append(
+                {
+                    "tag": etag,
+                    "type": _safe(lambda e=e: str(e.getType())),
+                }
+            )
+
+        return data
+
+    try:
+        return _json(WORKER.call(job, timeout=120))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+# --------------------------------------------------------------------------
+# 通用建模：几何 / 物理场 / 选择
+# --------------------------------------------------------------------------
+
+
+def _set_props(node, properties: dict | None) -> list[str]:
+    """把 Python 字典写进 COMSOL 节点，返回成功设置的键。"""
+    keys = []
+    for key, value in (properties or {}).items():
+        if isinstance(value, bool):
+            node.set(key, _jboolean(value))
+        elif isinstance(value, int):
+            node.set(key, _jint(value))
+        elif isinstance(value, float):
+            node.set(key, float(value))
+        elif isinstance(value, (list, tuple)):
+            node.set(key, [str(x) for x in value])
+        else:
+            node.set(key, str(value))
+        keys.append(key)
+    return keys
+
+
+def _jint(value: int):
+    import jpype
+
+    return jpype.JInt(int(value))
+
+
+def _jboolean(value: bool):
+    import jpype
+
+    return jpype.JBoolean(bool(value))
+
+
+def _first_component(j) -> str:
+    tags = _tags(j.modelNode())
+    if not tags:
+        raise RuntimeError("模型里没有组件，先创建组件（comsol_geometry 会自动建）。")
+    return tags[0]
+
+
+def _ensure_component(j, component: str = "", dimension: int = 3) -> str:
+    tags = _tags(j.modelNode())
+    if component:
+        if component in tags:
+            return component
+        # 明确指定了不存在的组件：创建它，而不是静默用第一个
+        j.modelNode().create(component)
+        j.modelNode(component).geom().create("geom1", int(dimension or 3))
+        return component
+    if tags:
+        return tags[0]
+    j.modelNode().create("comp1")
+    j.modelNode("comp1").geom().create("geom1", int(dimension or 3))
+    return "comp1"
+
+
+def _ensure_geometry(j, component: str, geometry: str = "", dimension: int = 3) -> str:
+    comp = j.modelNode(component)
+    tags = _tags(comp.geom())
+    if geometry and geometry in tags:
+        return geometry
+    if tags:
+        return tags[0]
+    comp.geom().create("geom1", int(dimension or 3))
+    return "geom1"
+
+
+def _geometry_dim(j, component: str, geometry: str) -> int:
+    try:
+        return int(j.modelNode(component).geom(geometry).getSDim())
+    except Exception:
+        return 3
+
+
+def _set_geometry_props(feat, properties: dict | None) -> list[str]:
+    """几何属性写入；布尔运算的 input/input2 走 selection，不能直接 set。"""
+    props = dict(properties or {})
+    changed: list[str] = []
+    for key in ("input", "input2"):
+        if key in props:
+            values = props.pop(key)
+            feat.selection(key).set([str(v) for v in values])
+            changed.append(key)
+    changed.extend(_set_props(feat, props))
+    return changed
+
+
+@mcp.tool(
+    description=(
+        "通用几何工具。action=list 列出现有几何和特征；create 新建特征"
+        "（feature_type 如 Block/Cylinder/Sphere/Rectangle/Circle/Import/Union/Difference）；"
+        "update 改属性；delete 删除特征；run 重建几何。"
+        "properties 是属性字典，如 {\"size\": [\"0.1\",\"0.1\",\"0.1\"], \"pos\": [\"0\",\"0\",\"0\"]}。"
+        "模型没有组件/几何时会自动创建（dimension 指定 2 或 3）。"
+    )
+)
+def comsol_geometry(
+    action: str = "list",
+    component: str = "",
+    geometry: str = "",
+    tag: str = "",
+    feature_type: str = "",
+    properties: dict | None = None,
+    dimension: int = 0,
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        action_lower = action.lower()
+
+        if action_lower == "list":
+            out = []
+            for ctag in _tags(j.modelNode()):
+                comp = j.modelNode(ctag)
+                for gtag in _tags(comp.geom()):
+                    g = comp.geom(gtag)
+                    out.append(
+                        {
+                            "component": ctag,
+                            "geometry": gtag,
+                            "dim": _safe(g.getSDim),
+                            "domains": _safe(g.getNDomains),
+                            "boundaries": _safe(g.getNBoundaries),
+                            "features": [
+                                {
+                                    "tag": t,
+                                    "type": _safe(lambda t=t, g=g: str(g.feature(t).getType())),
+                                }
+                                for t in _tags(g.feature())
+                            ],
+                        }
+                    )
+            return {"geometries": out}
+
+        ctag = _ensure_component(j, component, dimension or 3)
+        gtag = _ensure_geometry(j, ctag, geometry, dimension or 3)
+        g = j.modelNode(ctag).geom(gtag)
+
+        if action_lower in ("create", "add"):
+            if not feature_type:
+                raise ValueError("create 需要 feature_type，例如 Block。")
+            feature_tag = tag or f"{feature_type.lower()}_{len(_tags(g.feature())) + 1}"
+            feat = g.create(feature_tag, feature_type)
+            changed = _set_geometry_props(feat, properties)
+            return {
+                "created": feature_tag,
+                "feature_type": feature_type,
+                "component": ctag,
+                "geometry": gtag,
+                "properties_set": changed,
+            }
+
+        if action_lower in ("update", "set"):
+            if not tag:
+                raise ValueError("update 需要 tag。")
+            feat = g.feature(tag)
+            changed = _set_geometry_props(feat, properties)
+            return {"updated": tag, "properties_set": changed}
+
+        if action_lower in ("delete", "remove"):
+            if not tag:
+                raise ValueError("delete 需要 tag。")
+            g.feature().remove(tag)
+            return {"removed": tag}
+
+        if action_lower == "run":
+            t0 = time.time()
+            g.run()
+            return {
+                "geometry": gtag,
+                "domains": _safe(g.getNDomains),
+                "boundaries": _safe(g.getNBoundaries),
+                "elapsed_s": round(time.time() - t0, 2),
+            }
+
+        raise ValueError(f"未知 action：{action}，可用：list/create/update/delete/run")
+
+    try:
+        return _json(WORKER.call(job, timeout=600))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "通用物理场工具。action=list 列出接口和特征；add_interface 新建接口"
+        "（physics_type 如 HeatTransfer/SolidMechanics/LaminarFlow/Electrostatics）；"
+        "add_feature 给接口加特征（feature_type 如 TemperatureBoundary/HeatFluxBoundary/InletBoundary）；"
+        "update_feature 设置选择或属性；remove_feature/remove_interface 删除。"
+        "selection 传实体编号列表，或 named_selection 传命名选择的 tag。"
+        "dimension 为特征维度，0 表示按几何自动推断（3D 边界=2，2D 边界=1）。"
+    )
+)
+def comsol_physics(
+    action: str = "list",
+    component: str = "",
+    physics: str = "",
+    physics_type: str = "",
+    tag: str = "",
+    feature_type: str = "",
+    selection: list[int] | None = None,
+    named_selection: str = "",
+    properties: dict | None = None,
+    dimension: int = 0,
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        action_lower = action.lower()
+        ctag = component or _first_component(j)
+
+        if action_lower == "list":
+            out = []
+            for ptag in _tags(j.modelNode(ctag).physics()):
+                p = j.modelNode(ctag).physics(ptag)
+                out.append(
+                    {
+                        "tag": ptag,
+                        "type": _safe(lambda p=p: str(p.getType())),
+                        "label": _label(p),
+                        "features": [
+                            {
+                                "tag": ft,
+                                "type": _safe(lambda ft=ft, p=p: str(p.feature(ft).getType())),
+                                "selection": _safe(
+                                    lambda ft=ft, p=p: [
+                                        int(x) for x in p.feature(ft).selection().entities()
+                                    ]
+                                ),
+                            }
+                            for ft in _tags(p.feature())
+                        ],
+                    }
+                )
+            return {"component": ctag, "physics": out}
+
+        if action_lower == "add_interface":
+            if not physics_type:
+                raise ValueError("add_interface 需要 physics_type。")
+            gtag = _ensure_geometry(j, ctag, "", 3)
+            ptag = tag or physics_type.lower()[:8]
+            p = j.modelNode(ctag).physics().create(ptag, physics_type, gtag)
+            return {
+                "interface": ptag,
+                "type": physics_type,
+                "geometry": gtag,
+            }
+
+        if action_lower == "remove_interface":
+            if not physics:
+                raise ValueError("remove_interface 需要 physics。")
+            j.modelNode(ctag).physics().remove(physics)
+            return {"removed": physics}
+
+        if not physics:
+            raise ValueError("该操作需要 physics（接口 tag）。")
+        p = j.modelNode(ctag).physics(physics)
+
+        if action_lower == "add_feature":
+            if not feature_type:
+                raise ValueError("add_feature 需要 feature_type。")
+            geoms = _tags(j.modelNode(ctag).geom())
+            if not geoms:
+                raise RuntimeError("组件没有几何，先用 comsol_geometry 创建。")
+            gdim = _geometry_dim(j, ctag, geoms[0])
+            dim = int(dimension) if dimension else max(1, gdim - 1)
+            ftag = tag or f"{feature_type.lower()[:8]}_{len(_tags(p.feature())) + 1}"
+            feat = p.create(ftag, feature_type, int(dim))
+            if named_selection:
+                feat.selection().named(named_selection)
+            elif selection:
+                feat.selection().set([int(x) for x in selection])
+            changed = _set_props(feat, properties)
+            return {
+                "feature": ftag,
+                "type": feature_type,
+                "dimension": int(dim),
+                "selection": _safe(lambda: [int(x) for x in feat.selection().entities()]),
+                "properties_set": changed,
+            }
+
+        if action_lower in ("update_feature", "set_feature"):
+            if not tag:
+                raise ValueError("update_feature 需要 tag。")
+            feat = p.feature(tag)
+            if named_selection:
+                feat.selection().named(named_selection)
+            elif selection is not None:
+                feat.selection().set([int(x) for x in selection])
+            changed = _set_props(feat, properties)
+            return {
+                "feature": tag,
+                "selection": _safe(lambda: [int(x) for x in feat.selection().entities()]),
+                "properties_set": changed,
+            }
+
+        if action_lower == "remove_feature":
+            if not tag:
+                raise ValueError("remove_feature 需要 tag。")
+            p.feature().remove(tag)
+            return {"removed": tag}
+
+        raise ValueError(
+            f"未知 action：{action}，可用：list/add_interface/remove_interface/"
+            "add_feature/update_feature/remove_feature"
+        )
+
+    try:
+        return _json(WORKER.call(job, timeout=600))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "命名选择工具（对应 COMSOL 的 Box/Ball/Explicit Selection）。"
+        "action=list 列出选择及其实体；create 创建选择；remove 删除。"
+        "selection_type=Box 时用 box=[xmin,xmax,ymin,ymax,zmin,zmax]（2D 可只给 4 个数）；"
+        "Ball 时用 center=[x,y,z] + radius；Explicit 时用 entities=[...]。"
+        "entity_dim 为选择的实体维度：3=域、2=面（3D 边界）、1=边、0=自动取几何维度。"
+        "condition 默认 intersects（与选择区域相交即选中），需要完全包含时传 inside。"
+        "创建后可在 comsol_physics 里用 named_selection 把选择绑到边界条件上。"
+    )
+)
+def comsol_selection(
+    action: str = "list",
+    component: str = "",
+    tag: str = "",
+    selection_type: str = "Box",
+    entity_dim: int = 0,
+    box: list[float] | None = None,
+    center: list[float] | None = None,
+    radius: float = 0.0,
+    entities: list[int] | None = None,
+    condition: str = "",
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        ctag = component or _first_component(j)
+        comp = j.modelNode(ctag)
+        action_lower = action.lower()
+
+        if action_lower == "list":
+            out = []
+            for stag in _tags(comp.selection()):
+                sel = comp.selection(stag)
+                out.append(
+                    {
+                        "tag": stag,
+                        "type": _safe(lambda sel=sel: str(sel.getType())),
+                        "entities": _safe(lambda sel=sel: [int(x) for x in sel.entities()]),
+                    }
+                )
+            return {"component": ctag, "selections": out}
+
+        if action_lower == "remove":
+            if not tag:
+                raise ValueError("remove 需要 tag。")
+            comp.selection().remove(tag)
+            return {"removed": tag}
+
+        if action_lower != "create":
+            raise ValueError(f"未知 action：{action}，可用：list/create/remove")
+
+        sel_tag = tag or f"sel_{len(_tags(comp.selection())) + 1}"
+
+        geom_tag = _tags(comp.geom())[0] if _tags(comp.geom()) else ""
+        gdim = _geometry_dim(j, ctag, geom_tag) if geom_tag else 3
+        dim = int(entity_dim) if entity_dim else gdim
+        # 域选择用 intersects（避免边界重合判定失败），面/边用 inside（避免误选相邻实体）
+        cond = condition or ("intersects" if dim >= gdim else "inside")
+
+        sel = comp.selection().create(sel_tag, selection_type)
+        try:
+            sel.set("entitydim", _jint(dim))
+        except Exception:
+            pass
+
+        if selection_type == "Box":
+            if not box:
+                raise ValueError("Box 选择需要 box 坐标。")
+            coords = list(box)
+            if len(coords) == 4:
+                coords = coords + [-0.01, 0.01]
+            names = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"]
+            for name, value in zip(names, coords):
+                sel.set(name, float(value))
+            sel.set("condition", cond)
+        elif selection_type == "Ball":
+            if not center or len(center) < 2:
+                raise ValueError("Ball 选择需要 center。")
+            sel.set("posx", float(center[0]))
+            sel.set("posy", float(center[1]))
+            sel.set("posz", float(center[2]) if len(center) > 2 else 0.0)
+            sel.set("r", float(radius or 0.01))
+            sel.set("condition", cond)
+        elif selection_type == "Explicit":
+            if not entities:
+                raise ValueError("Explicit 选择需要 entities。")
+            sel.selection().set([int(x) for x in entities])
+        else:
+            raise ValueError(f"不支持的 selection_type：{selection_type}")
+
+        return {
+            "selection": sel_tag,
+            "type": selection_type,
+            "entity_dim": dim,
+            "entities": _safe(lambda: [int(x) for x in sel.entities()]),
+        }
+
+    try:
+        return _json(WORKER.call(job, timeout=120))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "模型体检：列出 COMSOL 报告的问题（未定义变量、空选择、几何/网格问题），"
+        "并检查是否缺几何、物理场、材料、网格、研究或解。求解失败后先跑这个。"
+    )
+)
+def comsol_diagnose() -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        report: dict[str, Any] = {
+            "model": model.name(),
+            "problems": _safe(model.problems) or [],
+            "checks": [],
+            "warnings": [],
+        }
+        comps = _tags(j.modelNode())
+        report["components"] = comps
+        if not comps:
+            report["checks"].append("模型没有组件")
+        for ctag in comps:
+            comp = j.modelNode(ctag)
+            geoms = _tags(comp.geom())
+            if not geoms:
+                report["checks"].append(f"{ctag}: 没有几何")
+            else:
+                g = comp.geom(geoms[0])
+                nd = _safe(g.getNDomains) or 0
+                if nd == 0:
+                    report["checks"].append(f"{ctag}: 几何没有任何域，是否忘了 run？")
+            if not _tags(comp.physics()):
+                report["checks"].append(f"{ctag}: 没有物理场")
+            if not _tags(comp.material()):
+                report["checks"].append(f"{ctag}: 没有材料")
+            if not _tags(comp.mesh()):
+                report["checks"].append(f"{ctag}: 没有网格")
+        studies = _tags(j.study())
+        if not studies:
+            report["checks"].append("没有研究（study）")
+        report["solutions"] = _safe(model.solutions) or []
+        if not report["solutions"]:
+            report["warnings"].append("还没有求解结果")
+        report["ok"] = not report["problems"] and not report["checks"]
+        return report
+
+    try:
+        return _json(WORKER.call(job, timeout=120))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+MATERIAL_PRESETS: dict[str, dict[str, str]] = {
+    "copper": {
+        "thermalconductivity": "400[W/(m*K)]",
+        "density": "8960[kg/m^3]",
+        "heatcapacity": "385[J/(kg*K)]",
+        "youngsmodulus": "110e9[Pa]",
+        "poissonsratio": "0.35",
+        "electricconductivity": "5.998e7[S/m]",
+        "relpermittivity": "1",
+    },
+    "aluminum": {
+        "thermalconductivity": "237[W/(m*K)]",
+        "density": "2700[kg/m^3]",
+        "heatcapacity": "900[J/(kg*K)]",
+        "youngsmodulus": "70e9[Pa]",
+        "poissonsratio": "0.33",
+        "electricconductivity": "3.77e7[S/m]",
+        "relpermittivity": "1",
+    },
+    "steel": {
+        "thermalconductivity": "44.5[W/(m*K)]",
+        "density": "7850[kg/m^3]",
+        "heatcapacity": "475[J/(kg*K)]",
+        "youngsmodulus": "200e9[Pa]",
+        "poissonsratio": "0.30",
+        "electricconductivity": "4.032e6[S/m]",
+        "relpermittivity": "1",
+    },
+    "silicon": {
+        "thermalconductivity": "130[W/(m*K)]",
+        "density": "2329[kg/m^3]",
+        "heatcapacity": "700[J/(kg*K)]",
+        "youngsmodulus": "170e9[Pa]",
+        "poissonsratio": "0.28",
+        "relpermittivity": "11.7",
+        "electricconductivity": "1e-12[S/m]",
+    },
+    "water": {
+        "thermalconductivity": "0.6[W/(m*K)]",
+        "density": "1000[kg/m^3]",
+        "heatcapacity": "4180[J/(kg*K)]",
+        "dynamicviscosity": "1e-3[Pa*s]",
+        "relpermittivity": "80",
+        "electricconductivity": "5.5e-6[S/m]",
+    },
+    "air": {
+        "thermalconductivity": "0.026[W/(m*K)]",
+        "density": "1.2[kg/m^3]",
+        "heatcapacity": "1005[J/(kg*K)]",
+        "dynamicviscosity": "1.8e-5[Pa*s]",
+        "relpermittivity": "1",
+    },
+}
+
+HELP_TOPICS: dict[str, str] = {
+    "geometry": (
+        "3D: Block(size=[x,y,z], pos=[x,y,z]) / Cylinder(r, h, pos, axis) / "
+        "Sphere(r, pos) / Import(filename). 2D: Rectangle(size=[w,h], pos) / "
+        "Circle(r, pos). 布尔: Union/Difference/Intersection，用 input=[tag1,tag2]。"
+        "创建后调用 action=run 才会生效。"
+    ),
+    "heat": (
+        "接口 HeatTransfer。边界特征：TemperatureBoundary(T0，如 '373.15[K]')、"
+        "HeatFluxBoundary(q0，如 '1e4[W/m^2]')、ConvectiveHeatFlux(h, Text)、"
+        "ThermalInsulation(无属性)。域特征：HeatSource(Q0)。"
+        "材料属性组 def：thermalconductivity、density、heatcapacity。"
+    ),
+    "solid": (
+        "接口 SolidMechanics。边界：Fixed(无属性)、BoundaryLoad(Fx/Fy/Fz 或 perarea)、"
+        "Roller。域：LinearElasticMaterial(E, nu, rho)。"
+        "材料 def：youngsmodulus、poissonsratio、density。"
+    ),
+    "flow": (
+        "接口 LaminarFlow。边界：InletBoundary(U0 或 Uavf)、OutletBoundary(p0)、Wall。"
+        "材料 def：density、dynamicviscosity。"
+    ),
+    "electrostatics": (
+        "接口 Electrostatics。边界：Ground(无属性)、Terminal(V0 或 Q0)。"
+        "材料 def：relpermittivity、electricconductivity。"
+    ),
+    "selection": (
+        "Box: box=[xmin,xmax,ymin,ymax,zmin,zmax], entity_dim 3=域/2=面/1=边。"
+        "Ball: center=[x,y,z], radius。Explicit: entities=[编号]。"
+        "绑定到物理场：comsol_physics 的 named_selection 参数。"
+    ),
+    "mesh": (
+        "全局尺寸：comsol_mesh action=size level=1..9（1 最细、5 正常、9 最粗），"
+        "或用 properties={hmax:0.005,hmin:0.0005,hgrad:1.3,hcurve:0.4}（会自动开 custom）。"
+        "2D 类型：FreeTri（三角）、FreeQuad（四边形）、Map（结构化，质量通常 1.0）。"
+        "3D：FreeTet、Sweep（扫掠，适合拉伸体）、Map。"
+        "局部细化：action=add feature_type=Size selection=[边/面编号] entity_dim=1/2，"
+        "再 properties={custom:'on',hmax:0.002}，工具会自动排到网格操作之前。"
+        "边界层：add BndLayer，再 add BndLayerProp parent=bl1 "
+        "properties={blnlayers:5,blstretch:1.2,inittype:'blhmin',blhmin:0.001}。"
+        "边分布：Distribution（numelem/elemratio/method=arithmetic|geometric）。"
+        "质量看 stats 的 min_quality/mean_quality：>0.3 好，0.1-0.3 一般，<0.01 要查原因。"
+        "做网格独立性时逐级加密（level 8/6/5/4），对比目标量变化。"
+    ),
+    "study": (
+        "用 comsol_study 建研究：action=create study_type=Stationary/Transient/"
+        "Eigenfrequency/Frequency，properties 写 step 属性（瞬态 tlist='range(0,1,10)'，"
+        "频域 freq='range(1,1,10)'）。action=add_step 给已有研究加步骤，"
+        "action=set 改属性，action=remove 删除。求解统一用 comsol_solve。"
+    ),
+    "sweep": (
+        "参数扫描用 comsol_sweep：parameters=['V0']，values=['1 2 3']，单位从参数定义自动推断。"
+        "多个参数时 values 长度必须与 parameters 一致；全因子组合会自动展开。"
+    ),
+}
+
+
+@mcp.tool(
+    description=(
+        "COMSOL 建模速查，不访问 COMSOL。topic 可选 geometry/heat/solid/flow/"
+        "electrostatics/selection/mesh/study/sweep。写模型前先查，能少踩属性名和单位的坑。"
+    )
+)
+def comsol_help(topic: str = "geometry") -> str:
+    key = topic.lower().strip()
+    if key in HELP_TOPICS:
+        return _json({"topic": key, "cheatsheet": HELP_TOPICS[key]})
+    return _json({"topics": list(HELP_TOPICS)})
+
+
+@mcp.tool(
+    description=(
+        "材料工具。action=list 列出材料和当前物性；create 新建材料，preset 可选 "
+        "copper/aluminum/steel/silicon/water/air，或用 properties 传自定义物性；"
+        "update 改属性；remove 删除。属性名如 thermalconductivity、density、"
+        "heatcapacity、youngsmodulus、poissonsratio、electricconductivity、"
+        "relpermittivity、dynamicviscosity，值可带单位。"
+    )
+)
+def comsol_material(
+    action: str = "list",
+    component: str = "",
+    tag: str = "",
+    preset: str = "",
+    properties: dict | None = None,
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        ctag = component or _first_component(j)
+        comp = j.modelNode(ctag)
+        action_lower = action.lower()
+
+        if action_lower == "list":
+            out = []
+            for mtag in _tags(comp.material()):
+                m = comp.material(mtag)
+                props = {}
+                for key in (
+                    "thermalconductivity",
+                    "density",
+                    "heatcapacity",
+                    "youngsmodulus",
+                    "poissonsratio",
+                    "electricconductivity",
+                    "relpermittivity",
+                    "dynamicviscosity",
+                ):
+                    value = _safe(
+                        lambda key=key, m=m: str(m.propertyGroup("def").get(key))
+                    )
+                    if value not in (None, "", "0.0"):
+                        props[key] = value
+                out.append({"tag": mtag, "label": _label(m), "properties": props})
+            return {
+                "component": ctag,
+                "materials": out,
+                "presets": sorted(MATERIAL_PRESETS),
+            }
+
+        if action_lower == "create":
+            values = dict(MATERIAL_PRESETS.get(preset.lower(), {}))
+            if preset and not values:
+                raise ValueError(f"未知预设 {preset}，可用：{sorted(MATERIAL_PRESETS)}")
+            values.update(properties or {})
+            if not values:
+                raise ValueError("create 需要 preset 或 properties。")
+            mtag = tag or f"mat{len(_tags(comp.material())) + 1}"
+            mat = comp.material().create(mtag, "Common")
+            changed = _set_props(mat.propertyGroup("def"), values)
+            return {
+                "material": mtag,
+                "preset": preset or None,
+                "properties_set": changed,
+            }
+
+        if action_lower == "update":
+            if not tag:
+                raise ValueError("update 需要 tag。")
+            mat = comp.material(tag)
+            changed = _set_props(mat.propertyGroup("def"), properties)
+            return {"material": tag, "properties_set": changed}
+
+        if action_lower in ("remove", "delete"):
+            if not tag:
+                raise ValueError("remove 需要 tag。")
+            comp.material().remove(tag)
+            return {"removed": tag}
+
+        raise ValueError(f"未知 action：{action}，可用：list/create/update/remove")
+
+    try:
+        return _json(WORKER.call(job, timeout=300))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+def _parameter_unit(j, name: str) -> str:
+    """从参数定义里取单位，例如 '373.15[K]' -> 'K'。"""
+    try:
+        value = str(j.param().get(name))
+    except Exception:
+        return ""
+    match = re.search(r"\[([^\]]+)\]", value)
+    return match.group(1) if match else ""
+
+
+@mcp.tool(
+    description=(
+        "参数扫描工具。action=list 查看现有研究及扫描配置；add 给研究加 Parametric "
+        "特征（parameters 是参数名列表，values 是每个参数的取值串，空格分隔，长度需与 "
+        "parameters 一致）；remove 删除扫描。加完后正常 comsol_solve 就会对所有组合求解。"
+    )
+)
+def comsol_sweep(
+    action: str = "list",
+    study: str = "",
+    parameters: list[str] | None = None,
+    values: list[str] | None = None,
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        action_lower = action.lower()
+
+        if action_lower == "list":
+            out = []
+            for stag in _tags(j.study()):
+                s = j.study(stag)
+                feats = []
+                for ft in _tags(s.feature()):
+                    f = s.feature(ft)
+                    item: dict[str, Any] = {
+                        "tag": ft,
+                        "type": _safe(lambda f=f: str(f.getType())),
+                    }
+                    if item["type"] == "Parametric":
+                        item["parameters"] = [
+                            str(x) for x in _safe(lambda f=f: f.getStringArray("pname")) or []
+                        ]
+                        item["values"] = [
+                            str(x)
+                            for x in _safe(lambda f=f: f.getStringArray("plistarr")) or []
+                        ]
+                    feats.append(item)
+                out.append({"study": stag, "features": feats})
+            return {"studies": out}
+
+        studies = _tags(j.study())
+        study_tag = study or (studies[0] if studies else "")
+        if not study_tag:
+            raise RuntimeError("没有研究（study），先创建研究和求解特征。")
+        s = j.study(study_tag)
+
+        if action_lower == "add":
+            if not parameters or not values:
+                raise ValueError("add 需要 parameters 和 values。")
+            if len(parameters) != len(values):
+                raise ValueError("parameters 和 values 长度必须一致。")
+            if "param" in _tags(s.feature()):
+                p = s.feature("param")
+            else:
+                p = s.create("param", "Parametric")
+            p.set("pname", [str(x) for x in parameters])
+            p.set("plistarr", [str(x) for x in values])
+            p.set("punit", [_parameter_unit(j, str(x)) for x in parameters])
+            moved = False
+            try:
+                s.feature().move("param", 0)
+                moved = True
+            except Exception:
+                pass
+            return {
+                "study": study_tag,
+                "parameters": list(parameters),
+                "values": list(values),
+                "moved_first": moved,
+            }
+
+        if action_lower in ("remove", "delete"):
+            if "param" in _tags(s.feature()):
+                s.feature().remove("param")
+                return {"study": study_tag, "removed": "param"}
+            return {"study": study_tag, "removed": None}
+
+        raise ValueError(f"未知 action：{action}，可用：list/add/remove")
+
+    try:
+        return _json(WORKER.call(job, timeout=300))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "模型管理。action=list 列出当前后端所有模型；remove 把模型从内存卸载（不删文件）；"
+        "rename 改模型显示名。切换当前模型用 comsol_use。"
+    )
+)
+def comsol_model(
+    action: str = "list",
+    name: str = "",
+    new_name: str = "",
+) -> str:
+    def job():
+        client = _need_client()
+        action_lower = action.lower()
+
+        if action_lower == "list":
+            return {
+                "models": [
+                    {
+                        "name": m.name(),
+                        "tag": str(m.java.tag()),
+                        "file": str(m.file()) if _has_file(m) else None,
+                    }
+                    for m in client.models()
+                ]
+            }
+
+        target = None
+        for m in client.models():
+            if name in (m.name(), str(m.java.tag())):
+                target = m
+                break
+        if target is None:
+            raise ValueError(f"找不到模型 {name}。")
+
+        if action_lower == "remove":
+            global MODEL
+            target_tag = str(target.java.tag())
+            current_tag = None
+            if MODEL is not None:
+                try:
+                    current_tag = str(MODEL.java.tag())
+                except Exception:
+                    current_tag = None
+            was_current = current_tag == target_tag
+            client.remove(target)
+            if was_current:
+                MODEL = None
+            _refresh_state()
+            if was_current:
+                remaining = client.models()
+                if remaining:
+                    MODEL = remaining[0]
+                    _refresh_state()
+            return {"removed": name, "current": None if MODEL is None else MODEL.name()}
+
+        if action_lower == "rename":
+            if not new_name:
+                raise ValueError("rename 需要 new_name。")
+            target.rename(new_name)
+            _refresh_state()
+            return {"renamed": new_name}
+
+        raise ValueError(f"未知 action：{action}，可用：list/remove/rename")
+
+    try:
+        return _json(WORKER.call(job, timeout=120))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+# --------------------------------------------------------------------------
+# 参数
+# --------------------------------------------------------------------------
+
+
+@mcp.tool(
+    description=(
+        "读取或设置全局参数。values 为 {名称: 值} 字典时设置参数（值可带单位，"
+        "如 '200[A]'、'1.5[mm]'），并返回设置后的全部参数；values 为空时只读取。"
+        "evaluate=true 时返回数值（带单位换算到 SI）。"
+    )
+)
+def comsol_params(values: dict[str, str] | None = None, evaluate: bool = False) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        if values:
+            for k, v in values.items():
+                j.param().set(str(k), _to_java_value(v))
+        out = {}
+        for name in j.param().varnames():
+            key = str(name)
+            try:
+                out[key] = str(j.param().get(key))
+            except Exception:
+                out[key] = None
+        if evaluate:
+            evaluated = {}
+            for key in list(out):
+                try:
+                    evaluated[key] = float(j.param().evaluate(key))
+                except Exception:
+                    evaluated[key] = out[key]
+            out = evaluated
+        return {"parameters": out, "changed": list(values or {})}
+
+    try:
+        return _json(WORKER.call(job, timeout=120))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+def _to_java_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return str(value)
+
+
+# --------------------------------------------------------------------------
+# 网格 / 求解
+# --------------------------------------------------------------------------
+
+
+def _mesh_stats(m) -> dict[str, Any]:
+    def as_int(fn):
+        value = _safe(fn)
+        try:
+            return int(value)
+        except Exception:
+            return None
+
+    def as_float(fn):
+        value = _safe(fn)
+        try:
+            return round(float(value), 4)
+        except Exception:
+            return None
+
+    return {
+        "elements": as_int(m.getNumElem),
+        "vertices": as_int(m.getNumVertex),
+        "min_quality": as_float(m.getMinQuality),
+        "mean_quality": as_float(m.getMeanQuality),
+        "max_growth": as_float(m.getMaxGrowthRate),
+    }
+
+
+def _mesh_feature_list(m) -> list[dict[str, Any]]:
+    out = []
+    for t in _tags(m.feature()):
+        f = m.feature(t)
+        selection = None
+        try:
+            selection = [int(x) for x in f.selection().entities()]
+        except Exception:
+            pass
+        out.append(
+            {
+                "tag": t,
+                "type": _safe(lambda f=f: str(f.getType())),
+                "selection": selection,
+            }
+        )
+    return out
+
+
+@mcp.tool(
+    description=(
+        "网格工具。action=list 查看特征树和统计；build 生成网格；size 设置全局尺寸"
+        "（level 1-9，1 最细 9 最粗；或用 properties 自定义 hmax/hmin/hgrad/hcurve）；"
+        "add 添加网格特征（FreeTri/FreeQuad/Map/Sweep/BndLayer/Size/Distribution/Refine/Import）；"
+        "update 改属性或选择；remove 删除；stats 只看统计和质量。"
+        "局部细化：add feature_type=Size，selection 传实体编号，entity_dim 传维度；"
+        "边界层：先 add BndLayer，再 add BndLayerProp 且 parent 指向 BndLayer 的 tag。"
+        "Sweep 的源面要传 selection_name='sourceface' 和 entity_dim=2（3D），"
+        "层数用 parent=swe 的 Distribution 特征设置 numelem。"
+        "Size/Distribution 会自动排到网格操作之前。结果含单元数、顶点数、最小/平均质量。"
+    )
+)
+def comsol_mesh(
+    action: str = "build",
+    component: str = "",
+    mesh: str = "",
+    size: int = 0,
+    level: int = 0,
+    tag: str = "",
+    feature_type: str = "",
+    properties: dict | None = None,
+    selection: list[int] | None = None,
+    entity_dim: int = 0,
+    parent: str = "",
+    selection_name: str = "",
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        ctag = component or _first_component(j)
+        comp = j.modelNode(ctag)
+        if not _tags(comp.mesh()):
+            comp.mesh().create("mesh1")
+        mtag = mesh or _tags(comp.mesh())[0]
+        m = comp.mesh(mtag)
+        action_lower = action.lower()
+        geom_tag = _tags(comp.geom())[0] if _tags(comp.geom()) else "geom1"
+        level_value = int(level or size or 0)
+
+        if action_lower == "list":
+            return {
+                "component": ctag,
+                "mesh": mtag,
+                "features": _mesh_feature_list(m),
+                "stats": _mesh_stats(m),
+            }
+
+        if action_lower == "stats":
+            return {"component": ctag, "mesh": mtag, "stats": _mesh_stats(m)}
+
+        if action_lower == "size":
+            feats = _tags(m.feature())
+            if "size" not in feats:
+                raise RuntimeError("找不到默认尺寸特征 size，先 build 一次。")
+            feat = m.feature("size")
+            if level_value:
+                feat.set("hauto", _jint(level_value))
+            if properties:
+                if any(k in properties for k in ("hmax", "hmin", "hgrad", "hcurve", "hnarrow")):
+                    feat.set("custom", "on")
+                _set_props(feat, properties)
+            return {
+                "mesh": mtag,
+                "level": level_value or None,
+                "properties_set": list(properties or {}),
+                "hint": "改完用 action=build 重新生成。",
+            }
+
+        if action_lower == "add":
+            if not feature_type:
+                raise ValueError(
+                    "add 需要 feature_type，例如 FreeTri/FreeQuad/Map/Sweep/BndLayer/Size/Distribution。"
+                )
+            ftype = feature_type
+            new_tag = tag or f"{ftype.lower()[:6]}_{len(_tags(m.feature())) + 1}"
+            if parent:
+                feat = m.feature(parent).create(new_tag, ftype)
+            else:
+                feat = m.create(new_tag, ftype)
+
+            if selection:
+                dim = int(entity_dim) if entity_dim else 0
+                if not dim:
+                    gdim = _geometry_dim(j, ctag, geom_tag) if _tags(comp.geom()) else 3
+                    dim = gdim
+                sel = feat.selection(selection_name) if selection_name else feat.selection()
+                sel.geom(geom_tag, _jint(dim))
+                sel.set([int(x) for x in selection])
+
+            _set_props(feat, properties)
+
+            moved = False
+            if not parent and ftype in ("Size", "Distribution", "CornerRefinement"):
+                try:
+                    grid_types = {"FreeTri", "FreeQuad", "FreeTet", "FreeHex", "Map", "Sweep", "BndLayer"}
+                    idx = len(_tags(m.feature()))
+                    for i, t in enumerate(_tags(m.feature())):
+                        if str(m.feature(t).getType()) in grid_types:
+                            idx = i
+                            break
+                    m.feature().move(new_tag, idx)
+                    moved = True
+                except Exception:
+                    pass
+
+            return {
+                "mesh": mtag,
+                "feature": new_tag,
+                "type": ftype,
+                "moved_before_grid": moved,
+                "features": _mesh_feature_list(m),
+            }
+
+        if action_lower == "update":
+            if not tag:
+                raise ValueError("update 需要 tag。")
+            feat = m.feature(parent).feature(tag) if parent else m.feature(tag)
+            if selection is not None:
+                dim = int(entity_dim) if entity_dim else 0
+                if not dim:
+                    gdim = _geometry_dim(j, ctag, geom_tag) if _tags(comp.geom()) else 3
+                    dim = gdim
+                sel = feat.selection(selection_name) if selection_name else feat.selection()
+                sel.geom(geom_tag, _jint(dim))
+                sel.set([int(x) for x in selection])
+            _set_props(feat, properties)
+            return {
+                "mesh": mtag,
+                "feature": tag,
+                "properties_set": list(properties or {}),
+                "selection": _safe(lambda: [int(x) for x in feat.selection().entities()]),
+            }
+
+        if action_lower in ("remove", "delete"):
+            if not tag:
+                raise ValueError("remove 需要 tag。")
+            if parent:
+                m.feature(parent).feature().remove(tag)
+            else:
+                m.feature().remove(tag)
+            return {"mesh": mtag, "removed": tag, "features": _mesh_feature_list(m)}
+
+        if action_lower == "build":
+            if level_value:
+                m.autoMeshSize(level_value)
+            t0 = time.time()
+            m.run()
+            return {
+                "component": ctag,
+                "mesh": mtag,
+                "level": level_value or None,
+                "stats": _mesh_stats(m),
+                "elapsed_s": round(time.time() - t0, 2),
+            }
+
+        raise ValueError(
+            f"未知 action：{action}，可用：list/build/size/add/update/remove/stats"
+        )
+
+    try:
+        return _json(WORKER.call(job, timeout=1800))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+
+def _begin_job(kind: str, operation: str = "") -> str:
+    """原子地占用求解槽位，避免两个后台求解同时提交。"""
+    job_id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}"
+    with STATE_LOCK:
+        if STATE.get("busy"):
+            started = STATE.get("job_started") or time.time()
+            raise ModelBusy(str(STATE.get("job") or "solve"), time.time() - started)
+        STATE.update(
+            busy=True,
+            job=job_id,
+            job_status="running",
+            job_started=time.time(),
+            last_error=None,
+            last_solve=None,
+        )
+    return job_id
+
+
+def _finish_job(ok: bool, result: Any = None, error: str | None = None) -> None:
+    with STATE_LOCK:
+        STATE.update(
+            busy=False,
+            job=None,
+            job_status="completed" if ok else "failed",
+            last_solve={
+                "ok": ok,
+                "result": result,
+                "error": error,
+                "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            last_error=None if ok else error,
+        )
+
+
+# --------------------------------------------------------------------------
+# 研究（study）
+# --------------------------------------------------------------------------
+
+_STUDY_STEP_TYPES = {
+    "stationary": "Stationary",
+    "stat": "Stationary",
+    "transient": "Transient",
+    "timedependent": "Transient",
+    "time": "Transient",
+    "eigenfrequency": "Eigenfrequency",
+    "eig": "Eigenfrequency",
+    "frequency": "Frequency",
+    "freq": "Frequency",
+}
+
+_STUDY_STEP_TAGS = {
+    "Stationary": "stat",
+    "Transient": "time",
+    "Eigenfrequency": "eig",
+    "Frequency": "freq",
+}
+
+
+def _resolve_step_type(study_type: str) -> str:
+    key = (study_type or "Stationary").strip()
+    return _STUDY_STEP_TYPES.get(key.lower(), key)
+
+
+def _study_step(tag: str) -> str:
+    return _STUDY_STEP_TAGS.get(tag, tag.lower()[:4])
+
+
+def _study_info(j, tag: str) -> dict[str, Any]:
+    st = j.study(tag)
+    steps = []
+    for ft in _tags(st.feature()):
+        feat = st.feature(ft)
+        props = {}
+        for key in ("tlist", "plist", "freq", "pulse"):
+            value = _safe(lambda key=key, feat=feat: str(feat.getString(key)))
+            if value:
+                props[key] = value
+        steps.append(
+            {
+                "tag": ft,
+                "type": _safe(lambda ft=ft, feat=feat: str(feat.getType())),
+                "properties": props,
+            }
+        )
+    return {"tag": tag, "label": _label(st), "steps": steps}
+
+
+@mcp.tool(
+    description=(
+        "研究（study）工具。action=list 列出研究和求解步骤；create 新建研究"
+        "（study_type: Stationary/Transient/Eigenfrequency/Frequency，properties 写 step 属性，"
+        "如 {'tlist':'range(0,1,10)'}）；add_step 给已有研究加步骤；"
+        "set 修改 study 或 step 属性；remove 删除研究。"
+        "创建后用 comsol_solve 运行。"
+    )
+)
+def comsol_study(
+    action: str = "list",
+    study: str = "",
+    study_type: str = "Stationary",
+    step: str = "",
+    properties: dict | None = None,
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        action_lower = action.lower()
+
+        if action_lower == "list":
+            studies = []
+            for tag in _tags(j.study()):
+                try:
+                    studies.append(_study_info(j, tag))
+                except Exception as exc:
+                    studies.append({"tag": tag, "error": str(exc)})
+            return {"studies": studies}
+
+        if action_lower == "create":
+            tag = study or f"std{len(_tags(j.study())) + 1}"
+            if tag in _tags(j.study()):
+                raise ValueError(f"研究 {tag} 已存在。")
+            step_type = _resolve_step_type(study_type)
+            step_tag = step or _study_step(step_type)
+            st = j.study().create(tag)
+            st.label(tag)
+            feat = st.create(step_tag, step_type)
+            _set_props(feat, properties)
+            return {
+                "created": tag,
+                "step": step_tag,
+                "step_type": step_type,
+                "properties_set": list(properties or {}),
+                "study": _study_info(j, tag),
+            }
+
+        if action_lower == "add_step":
+            if not study:
+                raise ValueError("add_step 需要 study。")
+            step_type = _resolve_step_type(study_type)
+            step_tag = step or _study_step(step_type)
+            if step_tag in _tags(j.study(study).feature()):
+                raise ValueError(f"研究 {study} 已有步骤 {step_tag}。")
+            feat = j.study(study).create(step_tag, step_type)
+            _set_props(feat, properties)
+            return {"study": study, "step": step_tag, "step_type": step_type}
+
+        if action_lower in ("set", "update"):
+            if not study:
+                raise ValueError("set 需要 study。")
+            node = j.study(study).feature(step) if step else j.study(study)
+            _set_props(node, properties)
+            return {
+                "study": study,
+                "step": step or None,
+                "properties_set": list(properties or {}),
+                "study_info": _study_info(j, study),
+            }
+
+        if action_lower in ("remove", "delete"):
+            if not study:
+                raise ValueError("remove 需要 study。")
+            j.study().remove(study)
+            return {"removed": study}
+
+        raise ValueError(
+            f"未知 action：{action}，可用：list/create/add_step/set/remove"
+        )
+
+    try:
+        return _json(WORKER.call(job, timeout=300, operation="study"))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "运行研究（求解）。study 为空时用第一个研究。background=true 时立即返回 job_id，"
+        "求解在后台进行，之后用 comsol_status 查看 job_status/耗时/结果；"
+        "只有 status 可以在求解期间调用，其他修改类工具会快速返回 MODEL_BUSY。"
+    )
+)
+def comsol_solve(study: str = "", background: bool = False) -> str:
+    def prepare():
+        model = _need_model()
+        j = model.java
+        tags = _tags(j.study())
+        if not tags:
+            raise RuntimeError("模型里没有研究（study），请先用 comsol_study 创建。")
+        tag = study or tags[0]
+        if tag not in tags:
+            raise ValueError(f"没有研究 {tag}，现有：{tags}")
+        return model, tag
+
+    def run_solve(model, tag, job_id: str = ""):
+        j = model.java
+        if not job_id:
+            job_id = _begin_job("solve", tag)
+        t0 = time.time()
+        try:
+            j.study(tag).run()
+        except Exception as exc:
+            _finish_job(False, error=str(exc))
+            raise
+        result = {
+            "job_id": job_id,
+            "study": tag,
+            "elapsed_s": round(time.time() - t0, 2),
+            "solutions": _safe(model.solutions),
+        }
+        _finish_job(True, result=result)
+        return result
+
+    if background:
+        try:
+            job_id = _begin_job("solve", study or "auto")
+        except ModelBusy as exc:
+            return _json(_error_payload(exc))
+
+        def bg():
+            try:
+                model, tag = prepare()
+                run_solve(model, tag, job_id)
+            except Exception as exc:  # 后台任务必须自己记录失败，不能静默
+                _finish_job(False, error=str(exc))
+                log.exception("Background solve failed")
+
+        try:
+            task_id = WORKER.submit(bg, operation="solve")
+        except Exception as exc:
+            _finish_job(False, error=str(exc))
+            return _json(_error_payload(exc))
+        return _json(
+            {
+                "submitted": True,
+                "job_id": job_id,
+                "task_id": task_id,
+                "study": study or "auto",
+                "background": True,
+                "hint": "用 comsol_status 轮询 job_status；不要重复提交。",
+            }
+        )
+
+    try:
+        model, tag = WORKER.call(prepare, timeout=60, operation="solve:prepare")
+    except ModelBusy as exc:
+        return _json(_error_payload(exc))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+    def run_prepared():
+        return run_solve(model, tag)
+
+    try:
+        return _json(WORKER.call(run_prepared, timeout=7200, operation="solve"))
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json(_error_payload(exc))
+
+
+# --------------------------------------------------------------------------
+# 结果
+# --------------------------------------------------------------------------
+
+
+@mcp.tool(
+    description=(
+        "对表达式求值并给出统计量（min/max/mean/size）。expression 例如 'T'、"
+        "'es.normE'、'solid.mises'；unit 可选，如 'degC'。dataset 为空时用默认数据集。"
+    )
+)
+def comsol_eval(expression: str, unit: str = "", dataset: str = "") -> str:
+    def job():
+        model = _need_model()
+        if not (_safe(model.solutions) or []):
+            raise RuntimeError("模型还没有求解结果，先运行 comsol_solve。")
+        kwargs: dict[str, Any] = {}
+        if unit:
+            kwargs["unit"] = unit
+        if dataset:
+            kwargs["dataset"] = dataset
+        data = model.evaluate(expression, **kwargs)
+        if np is not None:
+            arr = np.asarray(data, dtype=float)
+            if arr.size == 1:
+                return {"expression": expression, "value": float(arr.ravel()[0])}
+            return {
+                "expression": expression,
+                "unit": unit or None,
+                "size": int(arr.size),
+                "min": float(np.nanmin(arr)),
+                "max": float(np.nanmax(arr)),
+                "mean": float(np.nanmean(arr)),
+            }
+        return {"expression": expression, "values": str(data)}
+
+    try:
+        return _json(WORKER.call(job, timeout=300))
+    except Exception as exc:
+        message = str(exc)
+        if "dataset" in message.lower():
+            message += "（模型可能还没有求解结果，先运行 comsol_solve）"
+        return _json({"error": message})
+
+
+@mcp.tool(
+    description=(
+        "画结果图并导出 PNG。expression 例如 'T'；unit 如 'degC'；title 为图标题。"
+        "自动按模型维度创建 2D/3D 表面图，file 为空时输出到 out/ 目录。返回图片路径。"
+    )
+)
+def comsol_plot(
+    expression: str,
+    unit: str = "",
+    title: str = "",
+    file: str = "",
+    width: int = 900,
+    height: int = 650,
+) -> str:
+    def job():
+        model = _need_model()
+        j = model.java
+        dim = _model_dim(j)
+        plot_type = "PlotGroup3D" if dim == 3 else "PlotGroup2D"
+        pg_tag = "pg_mcp"
+        if pg_tag in _tags(j.result()):
+            j.result().remove(pg_tag)
+        pg = j.result().create(pg_tag, plot_type)
+        try:
+            pg.label(title or expression)
+        except Exception:  # 标签重名时忽略，不影响导出的图
+            pass
+        surf = pg.create("surf1", "Surface")
+        surf.set("expr", expression)
+        if unit:
+            surf.set("unit", unit)
+        pg.run()
+
+        target = _resolve(file) if file else OUT_DIR / f"plot_{_slug(expression)}.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        img_tag = "img_mcp"
+        if img_tag in _tags(j.result().export()):
+            j.result().export().remove(img_tag)
+        img = j.result().export().create(img_tag, "Image")
+        img.set("plotgroup", pg_tag)
+        img.set("pngfilename", str(target))
+        img.set("width", str(width))
+        img.set("height", str(height))
+        img.run()
+        return {
+            "expression": expression,
+            "unit": unit or None,
+            "plot_group": pg_tag,
+            "image": str(target),
+            "exists": target.exists(),
+            "size_bytes": target.stat().st_size if target.exists() else None,
+        }
+
+    try:
+        return _json(WORKER.call(job, timeout=600))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+def _model_dim(j) -> int:
+    for ctag in _tags(j.modelNode()):
+        for gtag in _tags(j.modelNode(ctag).geom()):
+            d = _safe(j.modelNode(ctag).geom(gtag).getSDim)
+            if d:
+                return int(d)
+    return 3
+
+
+def _slug(text: str) -> str:
+    keep = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in text)
+    return keep[:60] or "plot"
+
+
+@mcp.tool(
+    description=(
+        "把表达式在网格上的取值导出为 CSV（含索引与数值）。expression 如 'T'，"
+        "file 为输出路径（相对 comsol-bridge 目录）。适合后续用 Python/Excel 分析。"
+    )
+)
+def comsol_export(expression: str, file: str, unit: str = "") -> str:
+    def job():
+        model = _need_model()
+        kwargs: dict[str, Any] = {}
+        if unit:
+            kwargs["unit"] = unit
+        data = model.evaluate(expression, **kwargs)
+        arr = np.asarray(data, dtype=float).ravel() if np is not None else [data]
+        coords: dict[str, Any] = {}
+        for axis in ("x", "y", "z"):
+            values_axis = _safe(lambda axis=axis: model.evaluate(axis))
+            if values_axis is not None and np is not None:
+                try:
+                    coords[axis] = np.asarray(values_axis, dtype=float).ravel()
+                except Exception:
+                    pass
+        target = _resolve(file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", newline="", encoding="utf-8-sig") as fh:
+            writer = csv.writer(fh)
+            header = ["index"] + [axis for axis in ("x", "y", "z") if axis in coords] + [expression]
+            writer.writerow(header)
+            for i, value in enumerate(arr):
+                row = [i] + [
+                    float(coords[axis][i])
+                    for axis in ("x", "y", "z")
+                    if axis in coords and i < len(coords[axis])
+                ]
+                writer.writerow(row + [float(value)])
+        return {
+            "expression": expression,
+            "unit": unit or None,
+            "rows": len(arr),
+            "columns": header,
+            "file": str(target),
+            "size_bytes": target.stat().st_size,
+        }
+
+    try:
+        return _json(WORKER.call(job, timeout=600))
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+# --------------------------------------------------------------------------
+# Python / Java API 逃生舱
+# --------------------------------------------------------------------------
+
+
+@mcp.tool(
+    description=(
+        "在当前 COMSOL 会话里执行 Python 代码（COMSOL Java API 逃生舱）。"
+        "可用变量：model(mph Model)、java(model.java，com.comsol.model.Model)、"
+        "client、mph、np、json。最后一行若是表达式会作为返回值。"
+        "示例：java.modelNode('comp1').physics().create('ht','HeatTransfer','geom1')"
+    )
+)
+def comsol_python(code: str) -> str:
+    def job():
+        j = MODEL.java if MODEL is not None else None
+        env = {
+            "model": MODEL,
+            "java": j,
+            "client": CLIENT,
+            "mph": mph,
+            "np": np,
+            "json": json,
+            "Path": Path,
+            "BASE": BASE,
+        }
+        tree = ast.parse(code)
+        last = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last = ast.Expression(tree.body.pop().value)
+        exec(compile(tree, "<comsol_python>", "exec"), env)  # noqa: S102
+        if last is not None:
+            value = eval(compile(last, "<comsol_python>", "eval"), env)
+            return {"result": _serialize(value)}
+        return {"result": None}
+
+    try:
+        result = WORKER.call(job, timeout=3600)
+        WORKER.call(_refresh_state, timeout=60)
+        return _json(result)
+    except Exception as exc:
+        _set(last_error=str(exc))
+        return _json({"error": str(exc), "traceback": traceback.format_exc()})
+
+
+def _serialize(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if np is not None:
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+    if isinstance(value, (list, tuple)):
+        return [_serialize(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _serialize(v) for k, v in value.items()}
+    try:
+        return str(value)
+    except Exception:
+        return repr(value)
+
+
+# --------------------------------------------------------------------------
+# 桌面联动
+# --------------------------------------------------------------------------
+
+
+@mcp.tool(
+    description=(
+        "启动 COMSOL Desktop 并连接当前后端 server（client-server 模式），"
+        "让用户能在图形界面里实时看到同一模型。open_file 可选，启动后打开该 .mph。"
+        "注意：会弹出 Connect to Server 窗口，需要用户点一下 Connect。"
+    )
+)
+def comsol_desktop(open_file: str = "") -> str:
+    state = _snapshot()
+    if not state.get("connected"):
+        return _json({"error": "还没有连接后端，先运行 comsol_start。"})
+    port = state.get("port") or DEFAULT_PORT
+    client_exe = _comsol_exe("comsolmphclient.exe")
+    if client_exe.exists():
+        args = [str(client_exe), "-server", "localhost", "-port", str(port)]
+    else:
+        args = [
+            str(_comsol_exe("comsol.exe")),
+            "mphclient",
+            "-server",
+            "localhost",
+            "-port",
+            str(port),
+        ]
+    if open_file:
+        args += ["-open", str(_resolve(open_file))]
+    try:
+        proc = subprocess.Popen(args, close_fds=True)
+        return _json(
+            {
+                "launched": True,
+                "pid": proc.pid,
+                "port": port,
+                "command": " ".join(args),
+                "hint": "在弹窗里点 Connect；之后 Desktop 与 MCP 共享同一个模型。",
+            }
+        )
+    except Exception as exc:
+        return _json(_error_payload(exc))
+
+
+@mcp.tool(
+    description=(
+        "截取 COMSOL Desktop 窗口为 PNG，让 AI 看到用户当前的界面和模型。"
+        "file 为空时输出到 out/ 目录。窗口未找到时返回错误。"
+    )
+)
+def comsol_screenshot(file: str = "") -> str:
+    try:
+        import win32gui
+        from PIL import ImageGrab
+    except Exception as exc:
+        return _json({"error": f"缺少截图依赖：{exc}"})
+
+    handles: list[tuple[int, str]] = []
+
+    def callback(hwnd, _):
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        title = win32gui.GetWindowText(hwnd)
+        if "COMSOL" in title:
+            handles.append((hwnd, title))
+        return True
+
+    win32gui.EnumWindows(callback, None)
+    if not handles:
+        return _json({"error": "没有找到 COMSOL 主窗口。"})
+
+    # 优先选非最小化、且标题里带 .mph 的窗口
+    def score(item):
+        hwnd, title = item
+        minimized = 1 if win32gui.IsIconic(hwnd) else 0
+        return (minimized, 0 if ".mph" in title else 1, -int(hwnd))
+
+    hwnd, title = min(handles, key=score)
+    restored = False
+    try:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, 9)  # SW_RESTORE
+            restored = True
+            time.sleep(0.8)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+            time.sleep(0.3)
+        except Exception:
+            pass
+        rect = win32gui.GetWindowRect(hwnd)
+        img = ImageGrab.grab(bbox=rect, all_screens=True)
+        target = _resolve(file) if file else OUT_DIR / f"desktop_{time.strftime('%H%M%S')}.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        img.save(target)
+        return _json(
+            {
+                "window": title,
+                "image": str(target),
+                "width": img.width,
+                "height": img.height,
+                "was_minimized": restored,
+            }
+        )
+    except Exception as exc:
+        return _json(_error_payload(exc))
+    finally:
+        if restored:
+            try:
+                win32gui.ShowWindow(hwnd, 6)  # SW_MINIMIZE，恢复用户原来的状态
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------
+# Cluster-Erweiterung (Slurm/SCC). Optional: schlägt sie fehl, bleiben alle
+# lokalen Tools unverändert nutzbar. Abschalten mit COMSOL_MCP_CLUSTER=0.
+# --------------------------------------------------------------------------
+
+
+def _current_model_file() -> str:
+    def job():
+        model = _need_model()
+        if not _has_file(model):
+            raise ValueError("Aktuelles Modell ist noch nicht gespeichert; erst comsol_save(path=...).")
+        return str(model.file())
+
+    return WORKER.call(job, timeout=60, operation="cluster_model_file")
+
+
+if os.environ.get("COMSOL_MCP_CLUSTER", "1") != "0":
+    try:
+        try:
+            from comsol_mcp import cluster as _cluster
+        except ImportError:
+            import cluster as _cluster  # type: ignore[no-redef]
+
+        _cluster.register(
+            mcp,
+            base=BASE,
+            log=log,
+            resolve=_resolve,
+            current_model_file=_current_model_file,
+            to_json=_json,
+            error_payload=_error_payload,
+        )
+    except Exception as _exc:
+        log.warning("Cluster extension not loaded: %s", _exc)
+
+
+# --------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------
+
+
+def main() -> None:
+    log.info("Starting COMSOL MCP server (base=%s)", BASE)
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
