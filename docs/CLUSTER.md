@@ -99,6 +99,19 @@ Auf dem Login-Knoten laufen nur `mkdir`, `sbatch`, `squeue`/`sacct`, `tail` und 
 COMSOL selbst startet ausschließlich im Slurm-Job, denn Rechnen auf Login-Knoten ist am SCC
 verboten.
 
+## Verbindungsabbrüche
+
+- Jeder Tool-Aufruf öffnet genau eine SSH-Verbindung (Submit lädt das Modell über dieselbe
+  Verbindung hoch, Fetch holt alle Dateien als ein tar-Stream). Bricht der Server eine
+  Verbindung vor der Anmeldung ab („Connection closed“), wird nach 5 s und 15 s erneut
+  versucht.
+- Viele Statusabfragen in kurzer Folge vermeiden: lieber alle paar Minuten fragen, und
+  `comsol_cluster_status()` ohne `job_id` fragt alle Jobs mit einer Verbindung ab.
+- Zugang nur aus dem Uni-Netz (BelWü) bzw. per VPN. Wechselt der Laptop das Netz (WLAN,
+  VPN aus), schlagen Verbindungen fehl.
+- `Permission denied (publickey,...)` heißt: Key-Freischaltung abgelaufen oder ungültig.
+  Dann einmal `ssh ka_xxxx@uc3.scc.kit.edu` mit OTP im Terminal.
+
 ## Grenzen
 
 - Nicht am echten Cluster getestet, nur gegen ein simuliertes ssh/Slurm. Der Name des

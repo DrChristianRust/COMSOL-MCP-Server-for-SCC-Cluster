@@ -24,11 +24,13 @@ COMSOL wird ausschließlich innerhalb des Slurm-Jobs gestartet.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shlex
 import subprocess
+import tarfile
 import threading
 import time
 from collections.abc import Callable
@@ -178,18 +180,24 @@ _AUTH_HINT = (
 )
 
 
-def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+def _run(
+    args: list[str],
+    timeout: float,
+    stdin_path: Path | None = None,
+    binary: bool = False,
+) -> subprocess.CompletedProcess:
+    """ssh/scp starten. binary=True liefert stdout als bytes (für tar-Streams)."""
     try:
-        return subprocess.run(
-            args,
-            check=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
+        if stdin_path is not None:
+            with open(stdin_path, "rb") as fh:
+                proc = subprocess.run(
+                    args, check=False, stdin=fh, capture_output=True, timeout=timeout
+                )
+        else:
+            proc = subprocess.run(
+                args, check=False, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=timeout,
+            )
     except FileNotFoundError as exc:
         raise ClusterError(
             f"{args[0]} nicht gefunden.",
@@ -199,6 +207,24 @@ def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise ClusterError(f"{args[0]} nach {timeout:.0f}s abgebrochen.", code="SSH_TIMEOUT") from exc
+    proc.stderr = proc.stderr.decode("utf-8", "replace")
+    if not binary:
+        proc.stdout = proc.stdout.decode("utf-8", "replace")
+    return proc
+
+
+# Abbrüche vor der Anmeldung (Server drosselt neue Verbindungen) sind vorübergehend:
+# kurz warten und erneut versuchen statt sofort zu scheitern.
+_TRANSIENT = ("connection closed", "connection reset", "kex_exchange_identification",
+              "timed out", "broken pipe")
+RETRY_DELAYS = (5, 15)
+
+
+def _transient(proc: subprocess.CompletedProcess) -> bool:
+    err = (proc.stderr or "").lower()
+    return proc.returncode == 255 and "permission denied" not in err and any(
+        t in err for t in _TRANSIENT
+    )
 
 
 def _check_auth(proc: subprocess.CompletedProcess, cfg: dict[str, Any]) -> None:
@@ -219,15 +245,30 @@ def _check_auth(proc: subprocess.CompletedProcess, cfg: dict[str, Any]) -> None:
         )
 
 
-def ssh(cfg: dict[str, Any], command: str, timeout: float | None = None, check: bool = True):
-    """Befehl auf dem Login-Knoten in einer Login-Shell (für `module`) ausführen."""
+def ssh(
+    cfg: dict[str, Any],
+    command: str,
+    timeout: float | None = None,
+    check: bool = True,
+    stdin_path: Path | None = None,
+    binary: bool = False,
+):
+    """Befehl auf dem Login-Knoten in einer Login-Shell (für `module`) ausführen.
+
+    Eine Verbindung pro Aufruf; bei vorübergehendem Abbruch bis zu zwei Wiederholungen.
+    """
     args = [cfg["ssh_command"], *_ssh_opts(cfg, "-p"), _target(cfg), "bash -lc " + shlex.quote(command)]
-    proc = _run(args, timeout or float(cfg["ssh_timeout"]))
+    for delay in (*RETRY_DELAYS, None):
+        proc = _run(args, timeout or float(cfg["ssh_timeout"]), stdin_path, binary)
+        if delay is None or not _transient(proc):
+            break
+        time_mod.sleep(delay)
     _check_auth(proc, cfg)
     if check and proc.returncode != 0:
+        out = proc.stdout if isinstance(proc.stdout, str) else ""
         raise ClusterError(
             f"Remote-Befehl fehlgeschlagen (exit {proc.returncode}): "
-            f"{(proc.stderr or proc.stdout).strip()[-800:]}",
+            f"{(proc.stderr or out).strip()[-800:]}",
             code="REMOTE_FAILED",
         )
     return proc
@@ -345,6 +386,21 @@ def build_job_script(
         "",
     ]
     return "\n".join(line for line in lines if line is not None)
+
+
+def _extract(data: bytes, target: Path, allowed: set[str]) -> list[str]:
+    """Nur erwartete, flache Dateien aus dem tar-Stream schreiben."""
+    written = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        for member in tar.getmembers():
+            if not member.isfile() or member.name not in allowed:
+                continue
+            src = tar.extractfile(member)
+            if src is None:
+                continue
+            (target / member.name).write_bytes(src.read())
+            written.append(member.name)
+    return written
 
 
 # --------------------------------------------------------------------------
@@ -499,10 +555,18 @@ def register(
                 return dump({"dry_run": True, "remote_dir": run_dir, "job_script": script,
                              "input": str(local), "size_mb": round(local.stat().st_size / 1e6, 2)})
 
-            ssh(cfg, f"mkdir -p {_q(run_dir)}")
-            scp(cfg, str(local), _remote(cfg, f"{run_dir}/input.mph"))
-            scp(cfg, str(script_path), _remote(cfg, f"{run_dir}/job.sh"))
-            proc = ssh(cfg, f"cd {_q(run_dir)} && sbatch --parsable job.sh")
+            # Eine einzige SSH-Verbindung: Verzeichnis anlegen, Modell über stdin
+            # hochladen, Jobskript schreiben, sbatch. Existiert job.sh schon, wurde
+            # der Job bereits abgeschickt (z. B. Abbruch nach sbatch): nicht doppelt.
+            d = _q(run_dir)
+            proc = ssh(
+                cfg,
+                f"if [ -e {d}/job.sh ]; then echo 'job.sh existiert bereits' >&2; exit 17; fi; "
+                f"mkdir -p {d} && cd {d} && cat > input.mph && "
+                f"printf '%s' {_q(script)} > job.sh && sbatch --parsable job.sh",
+                timeout=float(cfg["transfer_timeout"]),
+                stdin_path=local,
+            )
             job_id = proc.stdout.strip().splitlines()[-1].split(";")[0].strip()
             if not _JOB_ID.match(job_id):
                 raise ClusterError(f"Unerwartete sbatch-Ausgabe: {proc.stdout[-300:]}",
@@ -617,18 +681,20 @@ def register(
             local_dir = Path(rec.get("local_dir") or store.dir / "runs" / jid)
             local_dir.mkdir(parents=True, exist_ok=True)
             rd = rec["remote_dir"]
-            fetched, missing = [], []
             names = [f"slurm-{jid}.out", "batch.log", "exitcode"]
             if include_mph:
                 names.append("output.mph")
-            for fname in names:
-                try:
-                    scp(cfg, _remote(cfg, f"{rd}/{fname}"), str(local_dir / fname))
-                    fetched.append(fname)
-                except ClusterError as exc:
-                    if exc.code in ("SSH_AUTH", "SSH_CONNECT"):
-                        raise
-                    missing.append(fname)
+            # Eine einzige SSH-Verbindung: vorhandene Dateien als tar-Stream holen.
+            listing = " ".join(_q(n) for n in names)
+            proc = ssh(
+                cfg,
+                f"cd {_q(rd)} && for f in {listing}; do [ -f \"$f\" ] && echo \"$f\"; done "
+                "| tar -cf - -T -",
+                timeout=float(cfg["transfer_timeout"]),
+                binary=True,
+            )
+            fetched = _extract(proc.stdout, local_dir, set(names))
+            missing = [n for n in names if n not in fetched]
             out_mph = local_dir / "output.mph"
             data: dict[str, Any] = {
                 "job_id": jid,
